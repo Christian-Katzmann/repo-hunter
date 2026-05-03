@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>repo-hunter</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">repo-hunter</div>
+    <button id="new-run-btn" class="cta">+ new run</button>
+    <select id="run-select" aria-label="Select run"></select>
+    <div class="run-stats" id="run-stats"></div>
+    <div id="status-pill" class="status-pill" hidden>
+      <span class="status-text"></span>
+    </div>
+    <div class="spacer"></div>
+    <nav class="tabs" aria-label="View">
+      <button id="findings-btn" class="active" data-view="findings">findings</button>
+      <button id="shortlist-btn" data-view="shortlist">shortlist</button>
+      <button id="approved-btn" data-view="approved">approved</button>
+    </nav>
+  </header>
+
+  <main>
+    <aside id="gem-list" aria-label="Gems"></aside>
+    <section id="detail" aria-label="Detail">
+      <div class="empty">Select a gem on the left.</div>
+    </section>
+  </main>
+
+  <!-- live log panel — visible while a run is in progress -->
+  <div id="run-panel" class="run-panel" hidden>
+    <div class="run-panel-bar">
+      <span class="run-panel-title">
+        <span id="run-panel-config"></span>
+      </span>
+      <span class="spacer"></span>
+      <button id="run-panel-toggle" class="ghost">collapse</button>
+      <button id="cancel-run-btn" class="ghost danger">stop</button>
+    </div>
+    <pre id="run-log" class="run-log"></pre>
+  </div>
+
+  <!-- new-run modal -->
+  <dialog id="new-run-modal" class="modal" aria-label="New run">
+    <form id="new-run-form" method="dialog">
+      <div class="modal-header">
+        <h2>new hunt</h2>
+        <button type="button" class="modal-close" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <label class="field">
+          <span class="field-label">Topic</span>
+          <span class="field-hint">What should the agents hunt for? Leave blank for the default skill hunt.</span>
+          <textarea id="topic" name="topic" rows="2"
+            placeholder="e.g. Rust async patterns · RAG eval methodologies · browser automation"></textarea>
+        </label>
+
+        <div class="field">
+          <span class="field-label">Depth</span>
+          <span class="field-hint">How thorough. Longer = more graph-walking and a synthesis pass.</span>
+          <div class="seg" role="radiogroup" aria-label="Depth">
+            <input type="radio" name="depth" value="quick" id="depth-quick">
+              <label for="depth-quick">quick<small>~5 min</small></label>
+            <input type="radio" name="depth" value="standard" id="depth-standard" checked>
+              <label for="depth-standard">standard<small>~15-20 min</small></label>
+            <input type="radio" name="depth" value="deep" id="depth-deep">
+              <label for="depth-deep">deep<small>~30-45 min</small></label>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Models</span>
+          <span class="field-hint">Cost vs. quality tradeoff for the subagents.</span>
+          <div class="seg" role="radiogroup" aria-label="Preset">
+            <input type="radio" name="preset" value="light" id="preset-light">
+              <label for="preset-light">light<small>haiku</small></label>
+            <input type="radio" name="preset" value="balanced" id="preset-balanced" checked>
+              <label for="preset-balanced">balanced<small>haiku + opus</small></label>
+            <input type="radio" name="preset" value="heavy" id="preset-heavy">
+              <label for="preset-heavy">heavy<small>sonnet + opus</small></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="ghost modal-close">cancel</button>
+        <button type="submit" id="new-run-submit" class="cta">start hunt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@13/marked.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

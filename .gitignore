@@ -1,0 +1,12 @@
+# Build & runtime artifacts
+desktop/
+assets/icons/
+state/findings.db
+state/findings.db-*
+state/in-progress.json
+digest/runs/
+
+# OS / editor cruft
+.DS_Store
+*.swp
+*.swo

@@ -1,0 +1,13 @@
+{
+  "apps": [
+    {
+      "name": "Repo Hunter",
+      "slug": "repo-hunter",
+      "port": 5050,
+      "start_command": "node viewer/server.mjs",
+      "bundle_id": "com.user.repo-hunter",
+      "version": "0.1.0",
+      "polyfill_path": ""
+    }
+  ]
+}

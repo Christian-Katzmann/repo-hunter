@@ -1,0 +1,13 @@
+{
+  "name": "repo-hunter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Overnight skill-hunting agent swarm with browseable digest viewer.",
+  "scripts": {
+    "start": "node viewer/server.mjs",
+    "desktop:icons": "APP_NAME='Repo Hunter' APP_SLUG='repo-hunter' bash scripts/desktop-icons.sh",
+    "desktop:build": "bash scripts/desktop-build.sh",
+    "desktop:install": "bash scripts/desktop-install.sh",
+    "desktop:quit": "bash scripts/desktop-quit.sh"
+  }
+}
