@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "repo": {
+    "name": "repo-hunter",
+    "kind": "app",
+    "stakes": "medium",
+    "summary": "Single-user macOS app that orchestrates an overnight Claude Code agent swarm to hunt GitHub for opinionated, leveraged 'gem' workflows. Spawns real `claude` runs with a $10 budget cap, writes findings to digest/runs/<TS>/, persists cross-run memory in state/findings.db, presented in a local Node viewer + appified WebKit shell."
+  },
+  "entrypoints": {
+    "canonical": "AGENTS.md",
+    "overlays": [],
+    "architectural_authority": "~/Dev/skills/repo-hunter/SKILL.md",
+    "orchestrator_prompt": "orchestrator/hunt.md"
+  },
+  "contracts": {
+    "boot": true,
+    "commands": true,
+    "verification": true,
+    "safety": true,
+    "recovery": true,
+    "modules": false,
+    "memory": false,
+    "probes": false,
+    "maintenance": true
+  },
+  "paths": {
+    "commands": ".adx/commands.json",
+    "verification": ".adx/verification.json",
+    "risks": ".adx/risks.json",
+    "recovery": ".adx/recovery.md"
+  },
+  "notes": {
+    "memory_contract_skipped": "state/findings.db (SQLite) is the cross-run memory per SKILL.md core principle #4; a separate .adx/journal.jsonl would duplicate the function and rot.",
+    "modules_skipped": "Only 5 top-level dirs (orchestrator/, viewer/, state/, scripts/, digest/) and they are clearly named.",
+    "probes_skipped": "The system's purpose is taste-driven evaluation; a second-order eval layer would dilute it."
+  },
+  "last_audit": ".adx/audit/latest.json",
+  "last_verified": "2026-05-03T18:36:48Z",
+  "last_implementation": ".adx/implementation/2026-05-03T183648Z.json"
+}

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "levels": {
+    "fast": ["paths-no-junk", "appify-bake-check", "marker-not-orphaned"],
+    "full": ["paths-no-junk", "appify-bake-check", "marker-not-orphaned", "viewer-smoke", "terminal-log-ux-smoke", "db-schema-check"]
+  },
+  "change_type_matrix": [
+    {
+      "change_type": "viewer-edit",
+      "commands": ["paths-no-junk", "viewer-smoke", "terminal-log-ux-smoke"],
+      "notes": "Run viewer-smoke and terminal-log-ux-smoke after restarting `node viewer/server.mjs`. If you touched DB code, also run db-schema-check."
+    },
+    {
+      "change_type": "orchestrator-edit",
+      "commands": ["paths-no-junk"],
+      "notes": "No cheap proof exists for orchestrator/hunt.md changes — only a real $10 hunt confirms behavior. Read SKILL.md anti-patterns before editing."
+    },
+    {
+      "change_type": "schema-change",
+      "commands": ["db-schema-check"],
+      "notes": "Edit state/init.sh, run state-init, then db-schema-check. Update viewer/server.mjs and orchestrator/hunt.md insert/select sites in lockstep."
+    },
+    {
+      "change_type": "desktop-bundle",
+      "commands": ["appify-bake-check"],
+      "notes": "After desktop-build + desktop-install, the bake-check confirms the .app points at the right repo path. Owned by the appify skill."
+    },
+    {
+      "change_type": "post-crash",
+      "commands": ["marker-not-orphaned", "db-schema-check"],
+      "notes": "After a viewer/orchestrator crash, check for orphan markers and DB integrity. See .adx/recovery.md."
+    },
+    {
+      "change_type": "docs",
+      "commands": ["paths-no-junk"],
+      "notes": "Doc-only changes don't need other probes."
+    }
+  ],
+  "notes": {
+    "no_test_suite": "This repo has no automated test suite. The five probes above are the cheap-proof layer. Real behavioral verification of orchestrator changes still requires a $10 hunt — there is no shortcut.",
+    "probe_locations": "Each probe ID resolves to a command in .adx/commands.json (safety: read_only)."
+  }
+}

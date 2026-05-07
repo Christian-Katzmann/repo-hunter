@@ -1,0 +1,353 @@
+{
+  "adx": {
+    "audit_history": [
+      ".adx/audit/latest.json"
+    ],
+    "claims": {
+      "exists": false,
+      "invalid_lines": [],
+      "stale": []
+    },
+    "commands": {
+      "error": null,
+      "exists": true,
+      "ids": [
+        "viewer-start",
+        "viewer-start-npm",
+        "hunt-viewer",
+        "hunt-cli",
+        "state-init",
+        "desktop-build",
+        "desktop-install",
+        "desktop-quit",
+        "desktop-icons",
+        "paths-no-junk",
+        "appify-bake-check",
+        "marker-not-orphaned",
+        "viewer-smoke",
+        "db-schema-check"
+      ],
+      "invalid_cwd": [],
+      "invalid_entries": [],
+      "unsafe_by_default": [
+        {
+          "id": "viewer-start",
+          "safety": "local_mutation"
+        },
+        {
+          "id": "viewer-start-npm",
+          "safety": "local_mutation"
+        },
+        {
+          "id": "hunt-viewer",
+          "safety": "human_approval_required"
+        },
+        {
+          "id": "hunt-cli",
+          "safety": "human_approval_required"
+        },
+        {
+          "id": "state-init",
+          "safety": "local_mutation"
+        },
+        {
+          "id": "desktop-build",
+          "safety": "local_mutation"
+        },
+        {
+          "id": "desktop-install",
+          "safety": "local_mutation"
+        },
+        {
+          "id": "desktop-quit",
+          "safety": "destructive"
+        },
+        {
+          "id": "desktop-icons",
+          "safety": "local_mutation"
+        }
+      ]
+    },
+    "directory_exists": true,
+    "files": {
+      "advisory_rules": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/rails/advisory-rules.json"
+      },
+      "claims": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/claims.jsonl"
+      },
+      "commands": {
+        "bytes": 9887,
+        "empty": false,
+        "exists": true,
+        "headings": [],
+        "lines": 177,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/commands.json"
+      },
+      "journal": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/journal.jsonl"
+      },
+      "legacy_tour": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/tour.json"
+      },
+      "manifest": {
+        "bytes": 1545,
+        "empty": false,
+        "exists": true,
+        "headings": [],
+        "lines": 39,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/adx.json"
+      },
+      "modules_index": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/modules/index.json"
+      },
+      "probes": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/probes.json"
+      },
+      "readme": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/README.md"
+      },
+      "recovery": {
+        "bytes": 5313,
+        "empty": false,
+        "exists": true,
+        "headings": [
+          "# Recovery Notes",
+          "## Incomplete digest folder (no manifest.json)",
+          "## Stale `state/in-progress.json` (orphan marker)",
+          "## DB locked / WAL contention",
+          "## Baked PROJECT_ROOT drift after repo move",
+          "## First launch blocked by Gatekeeper",
+          "## Port collision",
+          "## Required CLI tool missing",
+          "## Stray stderr files at repo root",
+          "## The `--verbose` / `--output-format=stream-json` pairing"
+        ],
+        "lines": 140,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/recovery.md"
+      },
+      "risks": {
+        "bytes": 7681,
+        "empty": false,
+        "exists": true,
+        "headings": [],
+        "lines": 112,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/risks.json"
+      },
+      "tour": {
+        "bytes": 0,
+        "empty": false,
+        "exists": false,
+        "headings": [],
+        "lines": 0,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/workflows/tour.json"
+      },
+      "verification": {
+        "bytes": 1925,
+        "empty": false,
+        "exists": true,
+        "headings": [],
+        "lines": 43,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/verification.json"
+      }
+    },
+    "implementation_receipts": [],
+    "informal_journals": [],
+    "json_errors": {},
+    "manifest_error": null,
+    "manifest_version": 2,
+    "module_cards": [],
+    "rails": [],
+    "verification": {
+      "error": null,
+      "exists": true,
+      "unknown_command_refs": []
+    }
+  },
+  "agent_guidance": {
+    "canonical": "AGENTS.md",
+    "canonical_present": true,
+    "claude_overlay_present": false,
+    "codex_loaded_by_fallback": false,
+    "codex_overlay_present": false,
+    "fallback_evidence": [],
+    "missing": [],
+    "nested_agents": []
+  },
+  "ci": {
+    "commands": {},
+    "files": []
+  },
+  "danger": {
+    "has_migrations": false,
+    "has_prod_or_deploy_signals": false,
+    "has_secret_signals": false,
+    "signals": []
+  },
+  "env": {
+    "env_files": [],
+    "examples": []
+  },
+  "findings": [],
+  "generated_signals": [],
+  "guidance": {
+    "AGENTS.md": {
+      "bytes": 3565,
+      "empty": false,
+      "exists": true,
+      "headings": [
+        "# Agent Guide \u2014 Repo Hunter",
+        "## What this repo is",
+        "## Safest first command",
+        "## Operating rules",
+        "## Invariants you must not violate",
+        "## What this repo does NOT own"
+      ],
+      "lines": 81,
+      "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/AGENTS.md"
+    },
+    "CLAUDE.md": {
+      "bytes": 0,
+      "empty": false,
+      "exists": false,
+      "headings": [],
+      "lines": 0,
+      "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/CLAUDE.md"
+    },
+    "CODEX.md": {
+      "bytes": 0,
+      "empty": false,
+      "exists": false,
+      "headings": [],
+      "lines": 0,
+      "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/CODEX.md"
+    }
+  },
+  "max_total": 30,
+  "readme_commands": {},
+  "readmes": {
+    "README.md": {
+      "bytes": 4018,
+      "empty": false,
+      "exists": true,
+      "headings": [
+        "# Repo Hunter",
+        "## What it does",
+        "## What it doesn't do",
+        "## Hunting other things",
+        "## Why no separate \"hunter modes\"",
+        "## Running",
+        "# launch the dock app",
+        "# or kick off a hunt directly from terminal",
+        "# or start the viewer alone (no hunt)",
+        "## Layout",
+        "## Status"
+      ],
+      "lines": 90,
+      "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/README.md"
+    }
+  },
+  "root": "/Users/christiankatzmann/Dev/Playground/repo-hunter",
+  "scores": {
+    "arrive": 4,
+    "change": 3,
+    "compound": 1,
+    "recover": 4,
+    "start": 3,
+    "verify": 1
+  },
+  "source_of_truth": {
+    "dev": {
+      "confidence": "high",
+      "conflicts": [],
+      "evidence": [
+        "package.json:scripts.start"
+      ],
+      "value": "npm start"
+    },
+    "package_manager": {
+      "confidence": "low",
+      "conflicts": [],
+      "evidence": [],
+      "value": null
+    }
+  },
+  "stack": {
+    "dangerous_package_scripts": {},
+    "package_manager": {
+      "confidence": "low",
+      "conflicts": [],
+      "declared": null,
+      "evidence": [],
+      "lockfiles": [],
+      "value": null
+    },
+    "package_scripts": {
+      "desktop:build": "bash scripts/desktop-build.sh",
+      "desktop:icons": "APP_NAME='Repo Hunter' APP_SLUG='repo-hunter' bash scripts/desktop-icons.sh",
+      "desktop:install": "bash scripts/desktop-install.sh",
+      "desktop:quit": "bash scripts/desktop-quit.sh",
+      "start": "node viewer/server.mjs"
+    },
+    "signals": [
+      "package.json"
+    ]
+  },
+  "tests": {
+    "configs": [],
+    "directories": [],
+    "nested_directories": [],
+    "sample_files": []
+  },
+  "top_level_dirs": [
+    "assets",
+    "desktop",
+    "digest",
+    "docs",
+    "orchestrator",
+    "scripts",
+    "state",
+    "viewer"
+  ],
+  "total": 16,
+  "work_loop_hints": {
+    "compound": [
+      "No ADX journal was found."
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+- generic [active] [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]: repo-hunter
+    - navigation "Mode" [ref=e4]:
+      - button "hunts" [ref=e5] [cursor=pointer]
+      - button "ideas" [ref=e6] [cursor=pointer]
+    - button "+ new run" [ref=e7] [cursor=pointer]
+    - combobox "Select run" [ref=e8]:
+      - button "▾" [ref=e9] [cursor=pointer]: ▾
+    - navigation "View" [ref=e10]:
+      - button "findings" [ref=e11] [cursor=pointer]
+      - button "shortlist" [ref=e12] [cursor=pointer]
+      - button "approved" [ref=e13] [cursor=pointer]
+      - button "rejected" [ref=e14] [cursor=pointer]
+    - button "Settings" [ref=e15] [cursor=pointer]:
+      - img [ref=e16]
+  - main [ref=e18]:
+    - complementary "Gems" [ref=e19]
+    - region "Detail" [ref=e20]:
+      - generic [ref=e21]: Select a gem on the left.
+    - complementary "Notepad" [ref=e22]:
+      - generic [ref=e23]:
+        - generic [ref=e24]: notepad
+        - generic [ref=e25]: Pick a gem to write notes.
+      - text: Capture a thought… auto-saves to digest/notepads/. Visible to /repo-hunter-consultant.
+  - text: Waiting… Waiting…

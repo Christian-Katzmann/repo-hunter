@@ -10,6 +10,10 @@
   --keep-soft: rgba(127, 179, 158, 0.12);
   --borderline: #c4a06c;    /* ochre */
   --borderline-soft: rgba(196, 160, 108, 0.12);
+  --drop: #a87878;          /* dusty rose — rejected/dismissed */
+  --drop-soft: rgba(168, 120, 120, 0.12);
+  --distill: #8aa3c4;       /* slate blue — distilled ideas (4th fit mode) */
+  --distill-soft: rgba(138, 163, 196, 0.12);
   --link: #c4a06c;
   --mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Segoe UI', sans-serif;
@@ -19,6 +23,11 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
 
+/* The `hidden` attribute should always win over author display rules.
+ * Without this, elements that set display:flex (notepad-body, run-panel)
+ * stay visible even with [hidden] set. */
+[hidden] { display: none !important; }
+
 body {
   background: var(--bg);
   color: var(--text);
@@ -26,6 +35,12 @@ body {
   font-size: 14px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  /* Flex column lets the run-panel claim a real layout slot at the bottom
+     instead of floating over the gem list. When the panel is hidden it
+     contributes nothing; when visible, main shrinks to make room. */
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
 }
 
 ::selection { background: var(--borderline-soft); color: var(--text); }
@@ -39,8 +54,7 @@ header {
   padding: 10px 20px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
-  position: sticky;
-  top: 0;
+  flex: 0 0 auto;
   z-index: 10;
 }
 
@@ -50,6 +64,17 @@ header {
   letter-spacing: 0.04em;
   color: var(--text);
   font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Header items that should never wrap — defensive against narrow viewports
+ * and future additions. The header uses flex; without these, items break
+ * across lines instead of letting the spacer collapse. */
+header > .brand,
+header > .mode-toggle button,
+header > #new-run-btn,
+header > .tabs button {
+  white-space: nowrap;
 }
 
 .spacer { flex: 1; }
@@ -65,7 +90,6 @@ select, button {
   cursor: pointer;
   transition: border-color 0.1s, color 0.1s;
 }
-select { min-width: 240px; }
 select:hover, button:hover { border-color: var(--border-strong); }
 button.active {
   border-color: var(--borderline);
@@ -127,6 +151,11 @@ select:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: var(--keep-soft);
   border: 1px solid rgba(127, 179, 158, 0.3);
 }
+.gem-status-badge.rejected {
+  color: var(--drop);
+  background: var(--drop-soft);
+  border: 1px solid rgba(168, 120, 120, 0.3);
+}
 
 .gem-actions {
   display: flex;
@@ -142,15 +171,22 @@ select:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
   padding: 5px 10px;
   min-width: 0;
 }
+/* Active-bucket styling. Default (.is-current) uses borderline/ochre,
+   matching the shortlist hue. Approved + rejected get their own colors. */
 .gem-actions button.is-current {
   border-color: var(--borderline);
   color: var(--borderline);
   background: var(--borderline-soft);
 }
-.gem-actions button.approved.is-current {
+.gem-actions button.bucket-approved.is-current {
   border-color: var(--keep);
   color: var(--keep);
   background: var(--keep-soft);
+}
+.gem-actions button.bucket-rejected.is-current {
+  border-color: var(--drop);
+  color: var(--drop);
+  background: var(--drop-soft);
 }
 
 /* card-level status indicator (subtle, in the tags row) */
@@ -164,32 +200,41 @@ select:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
   border-color: rgba(127, 179, 158, 0.3);
   background: var(--keep-soft);
 }
-
-/* ─── status pill ────────────────────────────────────── */
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--borderline);
-  border: 1px solid rgba(196, 160, 108, 0.3);
-  background: var(--borderline-soft);
-  border-radius: 999px;
+.tag.status-rejected {
+  color: var(--drop);
+  border-color: rgba(168, 120, 120, 0.3);
+  background: var(--drop-soft);
 }
 
 /* ─── main layout ────────────────────────────────────── */
 
 main {
   display: grid;
+  /* Three-column layout when notepad is on. The notepad column is fixed
+   * width so the detail column carries the slack as the viewport changes. */
+  grid-template-columns: 380px 1fr 360px;
+  flex: 1 1 auto;
+  min-height: 0; /* let main shrink so its scrollable children can scroll */
+  position: relative;
+}
+body[data-notepad="off"] main {
   grid-template-columns: 380px 1fr;
-  height: calc(100vh - 51px);
+}
+body[data-notepad="off"] #notepad { display: none; }
+
+@media (max-width: 1100px) {
+  main { grid-template-columns: 360px 1fr 300px; }
 }
 
 @media (max-width: 800px) {
-  main { grid-template-columns: 1fr; }
+  main,
+  body[data-notepad="off"] main { grid-template-columns: 1fr; }
   #gem-list { max-height: 40vh; border-right: none; border-bottom: 1px solid var(--border); }
+  #notepad {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    max-height: 50vh;
+  }
 }
 
 #gem-list {
@@ -203,6 +248,175 @@ main {
   color: var(--muted);
   font-size: 13px;
   font-style: italic;
+}
+
+/* ─── hunts filter ───────────────────────────────────── */
+
+.hunts-filter-controls {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 8px;
+  margin: 0 0 4px;
+}
+
+.hunts-filter-controls input[type="search"] {
+  min-width: 0;
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 7px 9px;
+  outline: none;
+}
+.hunts-filter-controls input[type="search"]::placeholder {
+  color: rgba(136, 136, 146, 0.7);
+}
+.hunts-filter-controls input[type="search"]:hover {
+  border-color: var(--border-strong);
+}
+.hunts-filter-controls input[type="search"]:focus {
+  border-color: var(--borderline);
+}
+.hunts-filter-controls input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+
+.hunts-filter-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+  text-align: right;
+}
+
+.hunts-filter-clear {
+  padding: 5px 7px;
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--border);
+}
+.hunts-filter-clear:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* ─── topic card (per-run, sits above synthesis + gems) ───────── */
+/* The user's hunt prompt — meta-info, not primary content. Quiet by
+ * default with a one-line preview; expands inline to full text. Mono
+ * "topic" label sets the data-style register, the preview borrows the
+ * synthesis card's serif italic so multi-paragraph prompts read as
+ * prose, not config.
+ */
+.topic-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed var(--border);
+  border-radius: 0;
+  padding: 8px 10px 10px;
+  margin: 0 0 12px;
+  cursor: pointer;
+  font-family: inherit;
+  color: var(--muted);
+  transition: background 0.1s;
+}
+.topic-card:hover { background: var(--panel); }
+.topic-card.is-flat { cursor: default; }
+.topic-card.is-flat:hover { background: transparent; }
+.topic-card .topic-label {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  opacity: 0.7;
+}
+.topic-card .topic-preview {
+  flex: 1 1 0;
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.topic-card[aria-expanded="true"] .topic-preview { display: none; }
+.topic-card .topic-chevron {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+  display: inline-block;
+}
+.topic-card[aria-expanded="true"] .topic-chevron { transform: rotate(90deg); }
+/* Copy button — quiet trailing affordance. Lives at the right edge of the
+ * row, before the chevron. Reveal on hover/focus so the resting state
+ * stays calm; once interacted with it briefly turns "keep" green to
+ * confirm the clipboard write.
+ */
+.topic-card .topic-copy {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, border-color 0.12s, background 0.12s;
+}
+.topic-card:hover .topic-copy,
+.topic-card .topic-copy:focus-visible,
+.topic-card .topic-copy.is-copied { opacity: 1; }
+.topic-card .topic-copy:hover {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+.topic-card .topic-copy.is-copied {
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.4);
+  background: var(--keep-soft);
+}
+/* When the copy button comes before the chevron, push the chevron back
+ * to the trailing edge so the visual order reads: preview · copy · chevron.
+ */
+.topic-card .topic-copy + .topic-chevron { margin-left: 4px; }
+.topic-card .topic-full {
+  flex: 1 0 100%;
+  margin-top: 8px;
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  opacity: 0.92;
+  white-space: pre-wrap;
+  max-height: 32vh;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 /* ─── synthesis card (per-run, sits at top of findings list) ──── */
@@ -277,6 +491,7 @@ main {
 .gem-card.triaged.active { opacity: 1; }
 .gem-card.triaged.status-shortlist { border-left-color: var(--borderline); }
 .gem-card.triaged.status-approved  { border-left-color: var(--keep); }
+.gem-card.triaged.status-rejected  { border-left-color: var(--drop); }
 .gem-card.triaged .gem-rank-row,
 .gem-card.triaged .gem-summary,
 .gem-card.triaged .gem-tags { display: none; }
@@ -642,6 +857,9 @@ main {
   border: 1px solid var(--border);
   border-radius: 6px;
 }
+.seg.backend-seg {
+  grid-template-columns: repeat(2, 1fr);
+}
 .seg input[type="radio"] {
   position: absolute;
   opacity: 0;
@@ -678,29 +896,265 @@ main {
   box-shadow: 0 0 0 2px var(--borderline) inset;
 }
 
-/* ─── run panel (live logs while a hunt runs) ───────── */
+.run-safety-note {
+  border: 1px solid rgba(127, 179, 158, 0.28);
+  background: var(--keep-soft);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+}
 
-.run-panel {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  background: var(--panel);
-  border-top: 1px solid var(--border-strong);
-  z-index: 5;
-  max-height: 360px;
+/* ─── settings modal ─────────────────────────────────── */
+/*
+ * Sidebar (nav) + content. The modal is wider than the new-run modal because
+ * the prompts pane needs a real editor — ~720px wide × ~70vh tall. Adds the
+ * gear button next to the tabs, styled as a quiet ghost icon.
+ */
+
+.settings-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.settings-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.settings-btn svg { display: block; }
+
+.settings-modal {
+  width: 820px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 64px);
+}
+/* <dialog> is display:none by default; keep that, then switch to flex when
+ * actually opened. Without this guard the rules below would render the modal
+ * as a static block inside the page even while closed. */
+.settings-modal[open] {
   display: flex;
   flex-direction: column;
+}
+
+.settings-body {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 14px 10px;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+.settings-nav-item {
+  text-align: left;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  border-radius: 4px;
+}
+.settings-nav-item:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
+.settings-nav-item.is-active {
+  color: var(--borderline);
+  background: var(--borderline-soft);
+  border-color: rgba(196, 160, 108, 0.3);
+}
+
+.settings-content {
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.settings-pane {
+  display: none;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 12px;
+}
+.settings-pane.is-active { display: flex; }
+
+.settings-pane-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.settings-pane-head h3 {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  color: var(--text);
+  margin: 0 0 4px;
+}
+.settings-pane-hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0;
+  max-width: 420px;
+  line-height: 1.45;
+}
+.settings-pane-hint code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--text);
+}
+.settings-pane-head .seg.backend-seg {
+  flex: 0 0 auto;
+  width: 200px;
+}
+
+.prompts-editor {
+  flex: 1 1 auto;
+  min-height: 280px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 12px 14px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: none;
+  outline: none;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+.prompts-editor:focus { border-color: var(--borderline); }
+
+.prompts-status {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  min-height: 14px;
+}
+.prompts-status[data-kind="ok"]  { color: var(--keep); }
+.prompts-status[data-kind="err"] { color: var(--drop); }
+
+.settings-footer {
+  display: flex;
+  align-items: center;
+}
+.settings-footer-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--borderline);
+}
+
+/* ─── run panel(s) (live logs while hunt(s) run) ─────── */
+/*
+ * Layout: a wrapper #run-panels stacks one .run-panel per active backend.
+ * When only Claude (or only Codex) is running, just that panel is visible
+ * and takes the wrapper's whole budget. When both are running, the
+ * wrapper's flex budget splits between them (roughly half-and-half).
+ * The wrapper hides itself when neither slot is visible so the page's
+ * main area gets that vertical space back at idle.
+ */
+
+.run-panels {
+  /* Height is user-resizable via the drag handle at the top, persisted in
+   * localStorage. The min/max guardrails matter for two reasons: the floor
+   * stops the user from dragging the panel into uselessness, and (more
+   * importantly) without an explicit basis, the wrapper would size to its
+   * children — which use flex:1 1 0 (zero basis) — and collapse to a 2px
+   * sliver, hiding the log entirely. */
+  flex: 0 0 var(--run-panels-h, 260px);
+  min-height: 120px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-top: 1px solid var(--border-strong);
   box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.4);
 }
+.run-panels[hidden] { display: none; }
+
+.run-panels-resize {
+  flex: 0 0 6px;
+  cursor: ns-resize;
+  background: transparent;
+  transition: background 0.12s;
+  /* Sits above border-top of .run-panels so the grab target reaches the
+   * very edge — the user-visible affordance is the cursor change. */
+  margin-top: -1px;
+}
+.run-panels-resize:hover,
+.run-panels-resize.is-dragging {
+  background: var(--borderline-soft);
+}
+
+.run-panel {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.run-panel[hidden] { display: none; }
+/* When stacked, separate them with a divider line. */
+.run-panel + .run-panel { border-top: 1px solid var(--border); }
+
 /* Collapsed state: just hide the log; the panel naturally shrinks to the
  * bar's height. Earlier `max-height: 40px` clipped the toggle button so
  * clicks landed off-target — fixed by letting the panel auto-size. */
+.run-panel.collapsed { flex: 0 0 auto; }
 .run-panel.collapsed .run-log { display: none; }
+
+/* Backend chip in the panel bar — small uppercase label that visually
+ * distinguishes Claude from Codex when both panels are visible. */
+.run-panel-backend {
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.run-panel[data-backend="claude"] .run-panel-backend {
+  color: #c87a3a;
+  border-color: rgba(200, 122, 58, 0.4);
+}
+.run-panel[data-backend="codex"] .run-panel-backend {
+  color: #5db4d4;
+  border-color: rgba(93, 180, 212, 0.4);
+}
+.run-panel-config {
+  color: var(--borderline);
+}
 
 .run-panel-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
@@ -714,28 +1168,2522 @@ main {
   color: var(--borderline);
 }
 
+/* ─── Session 2: log body reshape ─────────────────────────────────────
+ *
+ * The log body is now a grid of rows, each with three columns:
+ *
+ *   ┌───────┬─┬────────────────────────────────────────┐
+ *   │ time  │▏│ content (sans narration + mono detail) │
+ *   │ 12:04 │▏│ launched a subagent · wave1-1          │
+ *   │       │▏│   ↳ found 3 candidates                  │
+ *   └───────┴─┴────────────────────────────────────────┘
+ *
+ * Time gutter stamps once per 30s bucket — most rows show empty space
+ * holding the column, which turns the panel from a stream into a
+ * logbook. Severity is communicated only by the 2px stripe in the
+ * second column; whole-line tints are gone. The content column splits
+ * into a sans register (narration: prose, plain-English tool labels,
+ * status text) and a mono register (paths, commands, raw evidence).
+ *
+ * Color resolves to four states — muted, ink, signal, alarm — and the
+ * stripe is the only place state shows. Backend identity lives only on
+ * the panel chip in the header bar. */
+
 .run-log {
+  --rh-state-muted:  var(--muted);
+  --rh-state-ink:    var(--text);
+  --rh-state-signal: var(--keep);          /* sage */
+  --rh-state-alarm:  #c46060;              /* warm terracotta — louder than --drop */
+  --rh-time-col:     42px;
+  --rh-stripe-col:   8px;                  /* 8px slot, 2px stripe + breathing space */
+
   flex: 1;
   margin: 0;
-  padding: 10px 14px;
+  padding: 8px 14px 10px;
   overflow-y: auto;
+  /* Default register is sans — narration is the spine of the log.
+   * Mono shows up only inside .mono spans (paths, commands, raw text). */
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--rh-state-ink);
+  /* Harmonize with panel chrome instead of dropping into --bg ("terminal pit").
+   * The whole panel now sits on one continuous surface. */
+  background: var(--panel);
+  position: relative;
+  scroll-behavior: smooth;
+}
+
+.run-log .log-row {
+  display: grid;
+  grid-template-columns: var(--rh-time-col) var(--rh-stripe-col) 1fr;
+  align-items: baseline;
+  column-gap: 0;
+  padding: 0;
+  /* Hidden by the layer toggle when the row's data-show-in doesn't match
+   * the active layer — see layer toggle rule below. */
+}
+.run-log .log-row[hidden] { display: none; }
+
+.run-log .log-row.log-search-hit .log-content {
+  border-radius: 3px;
+  background: var(--borderline-soft);
+}
+.run-log .log-row.log-search-current .log-content {
+  outline: 1px solid rgba(196, 160, 108, 0.55);
+  outline-offset: 1px;
+}
+
+/* ── time gutter ───────────────────────────────────────────
+ * Most rows leave the gutter empty; only the first row in each 30s
+ * bucket shows a stamp. The empty space holds the column visually,
+ * so the eye still gets a steady left rail. */
+.run-log .log-time {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.55;
+  letter-spacing: 0.02em;
+  padding-top: 2px;
+  user-select: none;
+}
+
+/* ── severity stripe ───────────────────────────────────────
+ * 2px tight stripe inside an 8px slot. Color comes from the row's
+ * data-state. No glow, no animation — state is the color, not the
+ * intensity. */
+.run-log .log-stripe {
+  align-self: stretch;
+  width: 2px;
+  margin: 1px 3px 1px 3px;
+  background: transparent;
+  border-radius: 1px;
+}
+.run-log .log-row[data-state="muted"]  .log-stripe { background: rgba(136, 136, 146, 0.18); }
+.run-log .log-row[data-state="ink"]    .log-stripe { background: rgba(136, 136, 146, 0.32); }
+.run-log .log-row[data-state="signal"] .log-stripe { background: var(--rh-state-signal); }
+.run-log .log-row[data-state="alarm"]  .log-stripe { background: var(--rh-state-alarm); }
+
+/* ── content column ────────────────────────────────────────
+ * Default register is sans (inherited from .run-log). Children
+ * decide their own typography: .narration is the sans register,
+ * .mono is the mono register. Both render at the same effective
+ * size so prose and paths sit on the same baseline. */
+.run-log .log-content {
+  min-width: 0;
+  padding: 1px 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.run-log .log-content .narration {
+  font-family: var(--sans);
+}
+.run-log .log-content .mono {
+  font-family: var(--mono);
+  font-size: 11px;          /* mono runs slightly tighter so x-height matches sans 12px */
+  color: var(--muted);
+}
+.run-log .log-content .mono.detail-strong {
+  color: var(--text);
+}
+.run-log .log-content .narration.sep {
+  color: var(--muted);
+  opacity: 0.55;
+  padding: 0 6px;
+}
+.provenance-labels {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: 8px;
+  vertical-align: baseline;
+}
+.provenance-label {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.provenance-label[data-provenance="verified"] {
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.35);
+}
+.provenance-label[data-provenance="cached"] {
+  color: var(--borderline);
+  border-color: rgba(196, 160, 108, 0.35);
+}
+.provenance-label[data-provenance="inferred"] {
+  color: var(--distill);
+  border-color: rgba(138, 163, 196, 0.35);
+}
+.provenance-label[data-provenance="skipped"] {
+  color: var(--muted);
+  border-color: var(--border-strong);
+}
+
+/* Row state → text emphasis. State on the stripe; the body text only
+ * gets emphasis when the meaning is structural (phase headings,
+ * launch / exit chrome). All other rows keep the default ink color. */
+.run-log .log-row[data-state="muted"] .log-content,
+.run-log .log-row[data-state="muted"] .log-content .narration {
+  color: var(--rh-state-muted);
+}
+.run-log .log-row[data-state="alarm"] .log-content .narration {
+  color: var(--rh-state-alarm);
+}
+
+/* ── per-event-type tweaks (typography only — no color encoding) ────
+ * These set weight, italics, indent, or a small pre-spacer; never
+ * whole-line tint. State is on the stripe. */
+
+/* Phase heading — visual divider when a phase begins/ends. Drawn from
+ * the same sans register but with a small pre-spacer so the eye
+ * registers a section break. */
+.run-log .log-row[data-event-type="phase"] {
+  padding-top: 6px;
+  padding-bottom: 2px;
+}
+.run-log .log-row[data-event-type="phase"] .log-content .narration {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 11px;
+  color: var(--distill);
+}
+
+/* Launch banner (top of every run) — small italic notice. */
+.run-log .log-row[data-event-type="launch"] .log-content .narration {
+  font-style: italic;
+  color: var(--muted);
+}
+
+/* Exit + final result — the summary lines at the very bottom. Slightly
+ * heavier so they read as conclusion, not body. */
+.run-log .log-row[data-event-type="exit"] .log-content .narration,
+.run-log .log-row[data-event-type="result"] .log-content .narration {
+  font-weight: 500;
+  color: var(--keep);
+}
+
+/* Agent return — slight indent so the spawn↔return relationship is
+ * visible at a glance without color encoding. */
+.run-log .log-row[data-event-type="agent_return"] .log-content {
+  padding-left: 12px;
+}
+.run-log .log-row[data-event-type="agent_return"] .log-content .return-arrow {
+  color: var(--muted);
+  opacity: 0.55;
+  padding-right: 6px;
+}
+
+/* Tool result — same indent as agent return, but quieter: it's
+ * supplementary detail, not a finding. */
+.run-log .log-row[data-event-type="tool_result"] .log-content {
+  padding-left: 12px;
+}
+.run-log .log-row[data-event-type="tool_result"] .log-content .narration {
+  color: var(--muted);
+}
+
+/* ── prose: the orchestrator's voice ───────────────────────
+ * Renders distinctly from procedural rows: humanist sans, italic,
+ * with a quote-mark pre-spacer. Long prose is grouped into
+ * paragraphs (consecutive PROSE events from the same speech merge
+ * into one .prose-paragraph element with line breaks between
+ * chunks), so the panel reads as a story when prose is present.
+ *
+ * The prose paragraph is the most prominent body element — it's the
+ * narrative thread. Everything else is instrument output around it. */
+.run-log .log-row[data-event-type="prose"] {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.run-log .log-row[data-event-type="prose"] .log-content {
+  padding-left: 4px;
+}
+.run-log .log-row[data-event-type="prose"] .prose-paragraph {
+  font-family: var(--sans);
+  font-style: italic;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+  margin: 2px 0;
+  white-space: pre-line;     /* honors the \n joiner between chunks */
+}
+
+/* ── notice (info / warn — non-transient) ──────────────────
+ * Used for paused/resumed/cancelled and similar single events. Sans
+ * italic, modest weight. The transient kind has its own demoted
+ * cluster row treatment below. */
+.run-log .log-row[data-event-type="notice"] .log-content .narration {
+  font-style: italic;
+  color: var(--text);
+}
+
+/* ── auto-fold cluster summary ─────────────────────────────
+ * "▸ 12 file reads · 8s" — replaces consecutive runs of similar tool
+ * events. Click to expand inline. The members of the cluster live
+ * on as siblings with .cluster-member set; .cluster-collapsed on
+ * the parent .run-log scopes the hide.
+ *
+ * Sans for the summary (it's narration), mono for the count when we
+ * include numbers (they read better right-aligned in mono). */
+.run-log .log-row.cluster-summary {
+  cursor: pointer;
+  user-select: none;
+}
+.run-log .log-row.cluster-summary .log-content .narration {
+  color: var(--muted);
+}
+.run-log .log-row.cluster-summary .cluster-caret {
+  display: inline-block;
+  width: 10px;
+  color: var(--muted);
+  opacity: 0.6;
+  font-family: var(--mono);
+  font-size: 10px;
+  transition: transform 0.12s ease;
+  margin-right: 4px;
+}
+.run-log .log-row.cluster-summary[data-expanded="true"] .cluster-caret {
+  transform: rotate(90deg);
+}
+.run-log .log-row.cluster-summary:hover .log-content .narration {
+  color: var(--text);
+}
+.run-log .log-row.cluster-summary:hover .cluster-caret {
+  opacity: 1;
+}
+/* Cluster members default to hidden; the summary row's click handler
+ * toggles .is-expanded on each matching member. CSS just gates the
+ * default-hidden / toggled-visible swap. */
+.run-log .log-row.cluster-member { display: none; }
+.run-log .log-row.cluster-member.is-expanded { display: grid; }
+
+/* ── transient warning cluster (Session 2 feature 5) ───────
+ * Stacked recoverable warnings — cache-TTL renewal, skill loading
+ * skips — collapse into a quiet inline row that says "N transient
+ * warnings · expand". Real errors are unaffected and remain prominent
+ * on their own rows. */
+.run-log .log-row.transient-summary {
+  cursor: pointer;
+  user-select: none;
+}
+.run-log .log-row.transient-summary .log-content .narration {
+  color: var(--muted);
+  font-style: italic;
+  opacity: 0.85;
+}
+.run-log .log-row.transient-summary[data-expanded="true"] .log-content .narration {
+  opacity: 1;
+}
+.run-log .log-row.transient-member { display: none; }
+.run-log .log-row.transient-member.is-expanded { display: grid; }
+
+/* ── scout summaries (terminal UX follow-up) ───────────────
+ * Sends/returns fold into one calm line after a scout finishes. Finding
+ * rows stay visible as their own first-class events. */
+.run-log .log-row.scout-summary {
+  cursor: pointer;
+  user-select: none;
+}
+.run-log .log-row.scout-summary .log-content .narration {
+  color: var(--muted);
+}
+.run-log .log-row.scout-summary .scout-caret {
+  display: inline-block;
+  width: 10px;
+  color: var(--muted);
+  opacity: 0.6;
+  font-family: var(--mono);
+  font-size: 10px;
+  transition: transform 0.12s ease;
+  margin-right: 4px;
+}
+.run-log .log-row.scout-summary[data-expanded="true"] .scout-caret {
+  transform: rotate(90deg);
+}
+.run-log .log-row.scout-summary:hover .log-content .narration {
+  color: var(--text);
+}
+.run-log .log-row.scout-summary:hover .scout-caret {
+  opacity: 1;
+}
+.run-log .log-row.scout-member { display: none; }
+.run-log .log-row.scout-member.is-expanded { display: grid; }
+
+/* ── layer toggle (Session 2 feature 1) ────────────────────
+ * The toggle on the panel bar sets data-layer on the .run-log. Each
+ * row carries a data-show-in attribute that lists the layers it
+ * appears in — focus / balance / full. CSS hides any row whose
+ * layer set doesn't include the current layer.
+ *
+ * Note: ~= matches a token within the attribute, so "focus balance
+ * full" matches all three layers. Cluster summaries always show
+ * (they ARE the rolled-up form); cluster members are gated by both
+ * their own layer and the summary's expanded state.
+ *
+ * "Full" mode shows everything — but auto-fold and transient cluster
+ * summaries still apply, so even Full benefits from rolled-up
+ * repetitive bash. The expand affordance is one click away. */
+.run-log[data-layer="focus"]   .log-row:not([data-show-in~="focus"]) { display: none; }
+.run-log[data-layer="balance"] .log-row:not([data-show-in~="balance"]) { display: none; }
+/* full layer: no hiding — even .log-row[data-show-in=""] would show, but
+ * we always set at least "full" on every row, so this is a no-op. */
+
+/* ── log wrapper (Session 2 feature 12 anchor) ─────────────
+ * The log itself scrolls. The wrap is a positioning context for
+ * the floating scroll-rejoin chip and shares the panel's flex
+ * budget so the log fills available space. */
+.run-log-wrap {
+  flex: 1;
+  position: relative;
+  display: flex;
+  min-height: 0;
+}
+.run-log-wrap > .run-log { flex: 1; min-height: 0; }
+.run-panel.collapsed .run-log-wrap { display: none; }
+
+/* Scroll-rejoin chip — appears when the user has scrolled up from the
+ * tail (auto-scroll already pauses there). Shows how many new events
+ * have arrived since they scrolled away. Click to scroll back to
+ * the bottom and dismiss. */
+.run-log-rejoin {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  z-index: 5;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.18s ease, transform 0.18s ease, border-color 0.15s;
+}
+.run-log-rejoin[hidden] { display: none; }
+.run-log-rejoin:not([hidden]) {
+  opacity: 1;
+  transform: translateY(0);
+}
+.run-log-rejoin:hover {
+  border-color: var(--keep);
+  color: var(--keep);
+}
+.run-log-rejoin .rejoin-arrow {
+  font-size: 12px;
+  line-height: 1;
+}
+.run-log-rejoin .rejoin-count {
   font-family: var(--mono);
   font-size: 11px;
-  line-height: 1.55;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.run-log-rejoin .rejoin-label {
+  color: var(--muted);
+}
+.run-log-rejoin:hover .rejoin-label { color: inherit; }
+
+/* ── layer toggle UI (in the panel bar) ────────────────────
+ * Quiet segmented control. Three buttons; the active one carries
+ * a soft sage tint. Stays out of the way at idle so it reads as
+ * a setting, not a mode switch. */
+.log-layer-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.log-layer-toggle .log-layer-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 3px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+.log-layer-toggle .log-layer-btn:hover {
+  color: var(--text);
+}
+.log-layer-toggle .log-layer-btn[aria-pressed="true"] {
+  background: var(--keep-soft);
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.3);
+}
+
+/* Log find — compact enough to live in the tool bar, scoped enough that it
+ * reads as "search this visible density" rather than a global app search. */
+.run-log-find {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 154px;
+  max-width: 240px;
+  flex: 0 1 210px;
+  padding: 1px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+.run-log-find:focus-within {
+  border-color: var(--borderline);
+}
+.run-log-find-input {
+  min-width: 64px;
+  flex: 1 1 92px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 10px;
+}
+.run-log-find-input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+.run-log-find-count {
+  min-width: 34px;
+  padding-right: 4px;
+  text-align: right;
+  color: var(--muted);
+  font-size: 10px;
+  user-select: none;
+}
+.run-log-find[data-state="match"] .run-log-find-count { color: var(--borderline); }
+.run-log-find[data-state="empty"] .run-log-find-count { color: #c46060; }
+.run-log-find-step,
+.run-log-find-clear {
+  width: 23px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+}
+.run-log-find-clear {
+  border-top-right-radius: 3px;
+  border-bottom-right-radius: 3px;
+}
+.run-log-find-step:hover,
+.run-log-find-clear:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
+.run-log-find-step:disabled,
+.run-log-find-clear:disabled {
+  opacity: 0.35;
+}
+
+/* ─── two-line humanist panel header ────────────────── */
+/*
+ * Replaces the muted mono single-line config string. Headline names the hunt
+ * in plain language — drawn from the topic prompt's first phrase so the user
+ * sees their own words, not generated copy. Meta line carries backend, depth,
+ * preset, and started-at in mono — same fields as before, just demoted.
+ */
+.run-panel-headline-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.run-panel-headline {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+.run-panel-headline.has-detail { cursor: help; }
+.run-panel-headline-empty {
+  color: var(--muted);
+  font-style: italic;
+  font-weight: 400;
+}
+.run-panel-meta {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+}
+.run-panel-meta .meta-divider { opacity: 0.5; padding: 0 4px; }
+
+/* The cancel/pause/resume buttons line up at the trailing edge. Pause sits
+ * right before stop so the eye reads "the safe option, then the loud one". */
+.run-panel-pause,
+.run-panel-resume {
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.run-panel-pause:hover { border-color: var(--distill); color: var(--distill); }
+.run-panel-resume      { padding: 5px 12px; }
+
+/* When a panel is in historical (post-mortem) mode the live-only controls
+ * disappear; just the collapse + dismiss-closer affordances remain. */
+.run-panel[data-mode="historical"] .run-panel-pause,
+.run-panel[data-mode="historical"] .run-panel-cancel { display: none; }
+.run-panel[data-mode="paused"] .run-panel-pause,
+.run-panel[data-mode="paused"] .run-panel-cancel { display: none; }
+
+/* ─── phase ribbon ──────────────────────────────────── */
+/*
+ * Horizontal strip of named phases above the status row. The active phase is
+ * filled, completed phases are dim/done-marked, future phases sit muted. No
+ * percentages — wall-clock duration is uncorrelated with completion in an
+ * agent swarm. We just say which named phase the run is in.
+ */
+.run-panel-ribbon {
+  display: flex;
+  gap: 4px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.run-panel-ribbon::-webkit-scrollbar { display: none; }
+.run-panel-ribbon[hidden] { display: none; }
+
+.ribbon-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 3px;
+  border: 1px dashed transparent;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: 0 0 auto;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+.ribbon-phase[data-state="future"] { border-color: var(--border); }
+.ribbon-phase[data-state="active"] {
+  color: var(--text);
+  background: var(--distill-soft);
+  border: 1px solid var(--distill);
+}
+.ribbon-phase[data-state="active"]::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--distill);
+  animation: ribbon-pulse 1.6s ease-in-out infinite;
+}
+.ribbon-phase[data-state="done"] {
+  color: var(--keep);
+  border: 1px solid transparent;
+}
+.ribbon-phase[data-state="done"]::before {
+  content: '✓';
+  font-size: 9px;
+  color: var(--keep);
+}
+.ribbon-arrow {
+  color: var(--border-strong);
+  font-size: 10px;
+  align-self: center;
+  flex: 0 0 auto;
+}
+@keyframes ribbon-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.5; transform: scale(0.7); }
+}
+
+/* ─── status row (headline + heartbeat + scouts + vitals) ────────── */
+
+.run-panel-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  min-height: 28px;
+}
+.run-panel-status[hidden] { display: none; }
+
+/* Heartbeat dot — pulses on activity, fades to amber after 30s of silence,
+ * red after 2 min. The thresholds live in JS so they can be tuned without
+ * a CSS round-trip. */
+.run-panel-heartbeat {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--keep);
+  flex: 0 0 auto;
+  transition: background 0.4s, box-shadow 0.4s;
+}
+.run-panel-heartbeat[data-state="alive"] {
+  background: var(--keep);
+  animation: heartbeat-pulse 1.8s ease-in-out infinite;
+}
+.run-panel-heartbeat[data-state="quiet"]  { background: var(--borderline); }
+.run-panel-heartbeat[data-state="silent"] { background: var(--drop); }
+.run-panel-heartbeat[data-state="paused"] { background: var(--distill); animation: none; }
+.run-panel-heartbeat[data-state="idle"]   { background: var(--border-strong); animation: none; }
+@keyframes heartbeat-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(127, 179, 158, 0.5); }
+  50%      { box-shadow: 0 0 0 4px rgba(127, 179, 158, 0); }
+}
+
+.run-panel-status-text {
+  font-family: var(--sans);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+.run-panel-status-text:empty::before {
+  content: 'Waiting…';
+  color: var(--muted);
+  font-weight: 400;
+  font-style: italic;
+}
+.run-panel-activity {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.run-panel-activity:empty { display: none; }
+.run-panel-phase-summary {
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--panel);
+}
+.run-panel-phase-summary[hidden],
+.run-panel-phase-summary:empty { display: none; }
+
+/* Vitals row — small numerals, generous spacing. Reference data, not headline
+ * content. Each item: small dim label + value in mono. */
+.run-panel-vitals {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.vital {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.vital-label {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.65;
+}
+.vital-value {
+  color: var(--text);
+  font-weight: 500;
+}
+.vital.scouts .vital-value { color: var(--keep); }
+.vital.scouts[data-zero="true"] .vital-value { color: var(--muted); font-weight: 400; }
+.vital.cost .vital-value { color: var(--borderline); }
+
+/* ─── closer card on completion ─────────────────────── */
+/*
+ * Renders inside the panel when the run finishes. Stays until dismissed —
+ * no auto-hide. Drawn entirely from canonical sources (manifest + run_usage),
+ * never from log heuristics.
+ */
+.run-panel-closer {
+  border-top: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+.run-panel-closer[hidden] { display: none; }
+.closer-title {
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.closer-title[data-status="paused"]   { color: var(--distill); }
+.closer-title[data-status="cancelled"]{ color: var(--drop); }
+.closer-title[data-status="errored"]  { color: var(--drop); }
+.closer-stats {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.closer-stats .closer-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.closer-stats .closer-stat-value {
+  color: var(--text);
+  font-weight: 500;
+}
+.closer-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.closer-actions button {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+/* ─── stop-with-consequences confirm ─────────────────── */
+/*
+ * Replaces window.confirm() with a small inline dialog inside the panel.
+ * Names what's saved (kept) and what's lost (in flight) before letting the
+ * user pull the trigger.
+ */
+.stop-confirm {
+  position: absolute;
+  right: 14px;
+  top: 100%;
+  margin-top: 6px;
+  background: var(--panel-2);
+  border: 1px solid #c46060;
+  border-radius: 4px;
+  padding: 12px 14px;
+  z-index: 20;
+  width: 320px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stop-confirm-head {
+  font-family: var(--sans);
+  font-weight: 600;
+  color: #c46060;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stop-confirm-body {
+  font-family: var(--sans);
+  color: var(--text);
+  line-height: 1.5;
+}
+.stop-confirm-body em {
+  color: var(--muted);
+  font-style: normal;
+}
+.stop-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.stop-confirm-actions .danger {
+  border-color: #c46060;
+  color: #c46060;
+}
+.stop-confirm-actions .danger:hover {
+  background: rgba(196, 96, 96, 0.1);
+}
+
+/* The bar needs `position: relative` for the absolutely-positioned confirm. */
+.run-panel-bar { position: relative; }
+
+/* ─── receipt header on the run page ─────────────────── */
+/*
+ * Persistent post-completion header at the top of the gem list. Same data
+ * the closer card surfaces, but page-level and permanent. Calm, scannable —
+ * a portfolio entry, not a celebration.
+ */
+.receipt-card {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.receipt-card[data-status="paused"]    { border-color: var(--distill); }
+.receipt-card[data-status="errored"]   { border-color: var(--drop); }
+.receipt-card[data-status="cancelled"] { border-color: var(--drop); }
+.receipt-title {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.receipt-title[data-status="paused"]    { color: var(--distill); }
+.receipt-title[data-status="cancelled"],
+.receipt-title[data-status="errored"]   { color: var(--drop); }
+.receipt-stats {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.receipt-stats .closer-stat-value { color: var(--text); font-weight: 500; }
+.receipt-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+.receipt-actions button { font-family: var(--mono); font-size: 11px; }
+
+/* ─── mode toggle (hunts vs ideas) ───────────────────── */
+
+.mode-toggle {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px;
+}
+.mode-toggle button {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 5px 12px;
+  font-size: 11px;
+  border-radius: 3px;
+}
+.mode-toggle button:hover {
+  border-color: transparent;
+  color: var(--text);
+}
+.mode-toggle button.active {
+  background: var(--borderline-soft);
+  color: var(--borderline);
+  border-color: rgba(196, 160, 108, 0.3);
+}
+
+/* Mode-aware chrome visibility. In ideas mode, hunts-specific controls
+ * disappear; in hunts mode, the ideas chrome disappears. CSS handles it
+ * so JS doesn't have to know about each element. */
+body[data-mode="ideas"] #new-run-btn,
+body[data-mode="ideas"] #run-picker,
+body[data-mode="ideas"] header > .tabs {
+  display: none;
+}
+.ideas-chrome { display: none; }
+body[data-mode="ideas"] .ideas-chrome {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* ─── ideas mode section headers ─────────────────────── */
+/* Two sections in ideas mode: "Ideas" (consultant skill output) and
+ * "Approved gems" (cross-run aggregation). Both live in the same list,
+ * separated by a small mono header. The hint slot lets the approved
+ * section explain "cross-run, run the consultant to convert" when
+ * there are no ideas yet — gentle nudge toward the next step. */
+.ideas-section-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 18px 14px 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  margin-top: 6px;
+}
+.ideas-section-header:first-child {
+  border-top: none;
+  margin-top: 0;
+  padding-top: 8px;
+}
+.ideas-section-label {
+  color: var(--text);
+  font-weight: 500;
+}
+.ideas-section-hint {
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 11px;
+  font-style: italic;
+}
+
+/* ─── idea cards (sidebar list) ──────────────────────── */
+
+.idea-card {
+  padding: 12px 14px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  margin-bottom: 4px;
+  transition: background 0.1s, border-color 0.1s;
+}
+.idea-card:hover { background: var(--panel); }
+.idea-card.active {
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+.idea-title {
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--text);
+  line-height: 1.3;
+  margin-bottom: 6px;
+}
+.idea-essence {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 6px 0;
+}
+.idea-pill-row,
+.idea-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+/* Detail-meta row gets an inline pill cluster too. */
+.idea-detail-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-right: 4px;
+}
+.empty-notes {
+  color: var(--muted);
+  font-style: italic;
+  font-size: 13px;
+}
+
+/* ─── pills (mode / status / tag) ────────────────────── */
+
+.pill {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Fit-mode pills — adopt/extract/distill/resurrect. Each gets a distinct
+ * hue so a list of cards reads as a colored mosaic of fit types. */
+.pill.mode-adopt {
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.3);
+  background: var(--keep-soft);
+}
+.pill.mode-extract {
+  color: var(--borderline);
+  border-color: rgba(196, 160, 108, 0.3);
+  background: var(--borderline-soft);
+}
+.pill.mode-distill {
+  color: var(--distill);
+  border-color: rgba(138, 163, 196, 0.3);
+  background: var(--distill-soft);
+}
+.pill.mode-resurrect {
+  color: var(--drop);
+  border-color: rgba(168, 120, 120, 0.3);
+  background: var(--drop-soft);
+}
+
+/* Lifecycle status pills. Incubating is intentionally muted — most ideas
+ * sit there and shouldn't visually compete with active/parked/killed. */
+.pill.status-incubating { color: var(--muted); }
+.pill.status-active {
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.3);
+  background: var(--keep-soft);
+}
+.pill.status-parked {
+  color: var(--borderline);
+  border-color: rgba(196, 160, 108, 0.3);
+  background: var(--borderline-soft);
+}
+.pill.status-killed {
+  color: var(--drop);
+  border-color: rgba(168, 120, 120, 0.3);
+  background: var(--drop-soft);
+}
+
+/* Tag pills — readable labels (lowercase, no letter-spacing) since these
+ * carry user-meaningful values like project names, not enum tokens. */
+.pill.tag-project,
+.pill.tag-skill {
+  color: var(--text);
+  border-color: var(--border-strong);
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 10px;
+}
+
+/* ─── run picker (custom combobox) ───────────────────── */
+/* Native <select> can't render SVG icons inside <option>, so this is a
+ * custom popover. Trigger shows the current selection in the same row
+ * shape used by every option: status icon, backend icon, name, date. */
+
+.run-picker {
+  position: relative;
+}
+.run-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.run-picker-trigger:hover { border-color: var(--border-strong); }
+.run-picker-trigger:focus-visible {
+  outline: none;
+  border-color: var(--borderline);
+}
+.run-picker-trigger::after {
+  content: '▾';
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.run-picker-trigger-content {
+  display: grid;
+  /* name (flex) · status · backend */
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.run-picker-empty {
+  color: var(--muted);
+  font-style: italic;
+  grid-column: 1 / -1;
+}
+
+/* Popover anchored to the trigger — fixed width, scrollable, lifted
+ * with a strong shadow so it reads as a separate surface. */
+.run-picker-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 360px;
+  max-height: 400px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  z-index: 100;
+}
+
+.run-option {
+  display: grid;
+  /* name (flex) · status · backend · trash (hover-only) */
+  grid-template-columns: 1fr auto auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+/* Trash sits in column 4. Mostly invisible at rest so the row reads
+ * cleanly; fades in on hover/focus of the row. Hovering the trash itself
+ * lights it red, signalling the destructive action. */
+.run-option-delete {
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 4px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.1s, color 0.1s, border-color 0.1s, background 0.1s;
+}
+.run-option:hover .run-option-delete,
+.run-option:focus-within .run-option-delete {
+  opacity: 0.55;
+}
+.run-option-delete:hover,
+.run-option-delete:focus-visible {
+  opacity: 1 !important;
+  color: var(--drop);
+  border-color: rgba(168, 120, 120, 0.3);
+  background: var(--drop-soft);
+  outline: none;
+}
+.run-option:hover, .run-option:focus {
+  background: var(--panel-2);
+  outline: none;
+}
+.run-option[aria-selected="true"] {
+  background: var(--borderline-soft);
+  color: var(--borderline);
+}
+
+/* Status icon (✓ complete, ⊘ incomplete, spinner running). Color comes
+ * from the icon class so the same SVG can carry different semantics. */
+.run-status-icon {
+  display: inline-flex;
+  align-items: center;
+}
+.run-status-icon.complete   { color: var(--keep); }
+.run-status-icon.incomplete { color: var(--drop); }
+.run-status-icon.running    { color: var(--borderline); }
+
+/* Backend icon — abstract glyph + brand color. */
+.run-backend-icon {
+  display: inline-flex;
+  align-items: center;
+}
+.run-backend-icon.claude { color: var(--keep); }
+.run-backend-icon.codex  { color: var(--distill); }
+
+/* Run name (nickname or fallback timestamp) is the primary handle. */
+.run-name {
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.run-option[aria-selected="true"] .run-name {
+  color: var(--borderline);
+  font-weight: 500;
+}
+
+/* Spinning animation for in-progress runs (respects reduced motion). */
+.spin {
+  animation: run-picker-spin 1.2s linear infinite;
+  transform-origin: center;
+}
+@keyframes run-picker-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+}
+
+/* ─── notepad drawer (per-gem sticky notes) ─────────────── */
+/* Sits in the third column of `main` when toggled on. The whole panel
+ * is keyed to the currently-selected gem; switching gems flushes any
+ * pending save and loads the new gem's body. The empty placeholder
+ * shows when no gem is selected, the body shows when one is.
+ *
+ * Visual rules:
+ *  - Same panel + border tokens as everything else (no special accent
+ *    for the notepad; the borderline/ochre accent is reserved for
+ *    state — saving, focused, has-notes indicator).
+ *  - Editor renders prose in --serif italic-friendly sans, larger and
+ *    looser than the rest of the detail panel — invites writing, not
+ *    reading.
+ */
+
+#notepad {
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.notepad-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  height: 100%;
+  padding: 28px 18px;
+  color: var(--muted);
+  text-align: center;
+  gap: 6px;
+}
+.notepad-empty-title {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+.notepad-empty-hint {
+  font-style: italic;
+  font-size: 13px;
+  max-width: 240px;
+  line-height: 1.5;
+}
+
+.notepad-body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.notepad-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.notepad-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 500;
+}
+.notepad-status {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  text-align: right;
+  /* Reserve space so the bar doesn't shift when text appears. */
+  min-height: 14px;
+  transition: color 0.2s ease;
+}
+.notepad-status.dirty   { color: var(--borderline); }
+.notepad-status.saving  { color: var(--borderline); }
+.notepad-status.saved   { color: var(--keep); }
+.notepad-status.error   { color: var(--drop); }
+
+.notepad-collapse {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.notepad-collapse:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.notepad-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-wrap: wrap;
+}
+.notepad-toolbar button {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 3px 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.4;
+  border-radius: 3px;
+  cursor: pointer;
+  min-width: 26px;
+  text-align: center;
+}
+.notepad-toolbar button:hover {
+  color: var(--text);
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+.notepad-toolbar button:active,
+.notepad-toolbar button.is-active {
+  color: var(--borderline);
+  background: var(--borderline-soft);
+  border-color: rgba(196, 160, 108, 0.3);
+}
+.notepad-toolbar button b { font-weight: 700; }
+.notepad-toolbar button i { font-style: italic; font-family: var(--serif); }
+.notepad-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  margin: 0 4px;
+}
+.notepad-toolbar .spacer { flex: 1; }
+
+.notepad-editor {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 22px 24px;
+  outline: none;
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text);
+  caret-color: var(--borderline);
+  /* Reduce the existing markdown-body margins so the editor reads as
+   * one continuous writing surface, not stacked content blocks. */
+}
+.notepad-editor:focus {
+  background: linear-gradient(var(--bg), var(--bg)) padding-box;
+}
+.notepad-editor[contenteditable="true"]:empty::before {
+  content: attr(data-placeholder);
+  color: rgba(136, 136, 146, 0.55);
+  font-style: italic;
+  pointer-events: none;
+}
+.notepad-editor h1, .notepad-editor h2, .notepad-editor h3 {
+  margin: 14px 0 6px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+.notepad-editor h1 { font-size: 17px; }
+.notepad-editor h2 { font-size: 15px; }
+.notepad-editor h3 { font-size: 14px; color: var(--muted); }
+.notepad-editor p { margin: 0 0 10px; }
+.notepad-editor p:last-child { margin-bottom: 0; }
+.notepad-editor ul,
+.notepad-editor ol { margin: 0 0 10px 22px; }
+.notepad-editor li { margin-bottom: 3px; }
+.notepad-editor code {
+  background: var(--panel);
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--borderline);
+}
+.notepad-editor pre {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  border-radius: 4px;
+  margin: 0 0 10px;
+  overflow-x: auto;
+}
+.notepad-editor pre code {
+  background: none;
+  padding: 0;
+  color: var(--text);
+  font-size: 12px;
+}
+.notepad-editor blockquote {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+  color: var(--muted);
+  margin: 8px 0 12px;
+  font-style: italic;
+}
+.notepad-editor a {
+  color: var(--link);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(196, 160, 108, 0.3);
+}
+.notepad-editor a:hover { border-bottom-color: var(--link); }
+
+.notepad-footer {
+  padding: 6px 14px 8px;
+  border-top: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 22px;
+}
+
+/* Floating handle that appears bottom-right when the notepad is hidden.
+ * Single visible affordance to bring it back without grabbing screen
+ * real estate when off. */
+.notepad-reopen {
+  position: fixed;
+  right: 16px;
+  bottom: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 6px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  border-radius: 18px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  z-index: 50;
+  letter-spacing: 0.04em;
+}
+.notepad-reopen:hover {
+  border-color: var(--borderline);
+  color: var(--borderline);
+}
+body[data-notepad="on"] .notepad-reopen { display: none; }
+
+/* On gem cards: small dot indicating the gem has a sticky notepad with
+ * content. Sits in the rank row so it doesn't fight tags or summary.
+ * Color matches the borderline accent — same hue as the active toolbar
+ * button — so the eye pairs them subliminally. */
+.gem-card .has-notes-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--borderline);
+  margin-left: 6px;
+  font-size: 10px;
+}
+.gem-card .has-notes-dot::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--borderline);
+  display: inline-block;
+}
+.gem-card.triaged .has-notes-dot { color: var(--borderline); opacity: 0.85; }
+
+/* ─── slash-command popover (curated topic prompts) ───── */
+/* Anchored under the topic textarea inside the new-run modal. Opens
+ * when the textarea content starts with `/`; the rest of the line
+ * filters the list. Visual language follows the run-picker popover
+ * (lifted surface, ochre selection) so the modal feels coherent.
+ */
+
+.topic-field { position: relative; }
+
+/* Slash-mode visual on the textarea itself — a subtle ochre highlight
+ * tells the user "this is a command, not a topic" so they don't fire
+ * the hunt with `/foo` in the field by accident. */
+.topic-field.slashing textarea {
+  border-color: var(--borderline);
+  box-shadow: inset 0 0 0 1px var(--borderline-soft);
+}
+
+.prompt-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  overflow: hidden;
+}
+
+.prompt-list {
+  overflow-y: auto;
+  max-height: 240px;
+  padding: 4px;
+}
+.prompt-list:empty { display: none; }
+
+.prompt-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--text);
+}
+.prompt-row:hover,
+.prompt-row.is-active {
+  background: var(--panel-2);
+}
+.prompt-row.is-active {
+  background: var(--borderline-soft);
+}
+.prompt-row.is-active .prompt-row-label {
+  color: var(--borderline);
+}
+
+.prompt-row-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.prompt-row-label {
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.prompt-row-preview {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.prompt-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.prompt-row:hover .prompt-row-meta,
+.prompt-row.is-active .prompt-row-meta { opacity: 1; }
+/* Skill-authored prompts get a faint accent tag so the user can tell
+ * "the consultant suggested this" from "I wrote this". */
+.prompt-row-source {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+.prompt-row-source.source-skill {
+  color: var(--keep);
+  border-color: rgba(127, 179, 158, 0.3);
+  background: var(--keep-soft);
+}
+.prompt-row-delete {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+  align-self: center;
+}
+.prompt-row-delete:hover {
+  color: var(--drop);
+  border-color: var(--drop);
+}
+
+.prompt-empty {
+  padding: 12px 14px;
+  color: var(--muted);
+  font-size: 12px;
+  font-family: var(--sans);
+  border-bottom: 1px solid var(--border);
+}
+.prompt-empty-line { color: var(--text); margin-bottom: 4px; }
+.prompt-empty-hint { font-style: italic; }
+
+.prompt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.prompt-foot-help {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+.prompt-add {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  padding: 3px 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.prompt-add:hover {
+  border-color: var(--borderline);
+  color: var(--borderline);
+}
+
+/* Inline new-prompt form: replaces the list when adding so the user's
+ * focus stays in the popover, not jumping to a separate dialog. */
+.prompt-new-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.prompt-new-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.prompt-new-form textarea {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.prompt-new-form textarea:focus { border-color: var(--borderline); }
+.prompt-new-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.prompt-new-actions button {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 12px;
+}
+
+/* "Save this prompt for next time" checkbox — sits beneath the topic
+ * textarea (and behind the popover when slashing). Unobtrusive: small
+ * mono label, dimmed by default, tightens up when checked. */
+.topic-save-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 4px 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  width: max-content;
+}
+.topic-save-row input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--bg);
+  cursor: pointer;
+  position: relative;
+  transition: border-color 0.1s, background 0.1s;
+  flex-shrink: 0;
+}
+.topic-save-row input[type="checkbox"]:hover {
+  border-color: var(--borderline);
+}
+.topic-save-row input[type="checkbox"]:checked {
+  background: var(--borderline);
+  border-color: var(--borderline);
+}
+.topic-save-row input[type="checkbox"]:checked::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 0px;
+  width: 4px;
+  height: 8px;
+  border: solid #1a1207;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.topic-save-row:has(input:checked) { color: var(--text); }
+
+/* The hint shows the / glyph as a key. Same treatment as ⌘B / ⌘I. */
+kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text);
+}
+
+/* ─── ideas mode: workbench chrome ──────────────────── */
+/* Sticky control bar at the top of #gem-list when in ideas mode.
+ * Stack: sub-tabs · search · project chips · status chips · sort.
+ * Scrollable card list lives below in .ideas-body. */
+
+.ideas-controls {
+  position: sticky;
+  top: -8px;                       /* eats the gem-list padding so it pins flush */
+  margin: -8px -8px 8px;
+  padding: 10px 10px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* sub-tabs (Ideas | Approvals) — small, tight, mono */
+.ideas-subtabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin: -4px -2px 4px;
+}
+.ideas-subtab {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 1.5px solid transparent;
+  padding: 6px 10px 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: color 0.1s, border-color 0.1s;
+}
+.ideas-subtab:hover { color: var(--text); }
+.ideas-subtab.active {
+  color: var(--text);
+  border-bottom-color: var(--borderline);
+}
+.ideas-subtab-count {
+  font-size: 10px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel);
+}
+.ideas-subtab.active .ideas-subtab-count {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* search bar — searches title + essence + body + tags + source-gem title.
+ * Live filter (no submit). Esc clears. */
+.ideas-search-row { display: flex; }
+#ideas-search {
+  flex: 1;
+  appearance: none;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 7px 10px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  line-height: 1.2;
+  outline: none;
+  transition: border-color 0.1s;
+}
+#ideas-search::placeholder { color: var(--muted); }
+#ideas-search:hover { border-color: var(--border-strong); }
+#ideas-search:focus { border-color: var(--borderline); }
+/* Hide the native search clear (X) — Esc does the same job and the
+ * webkit cancel button conflicts with our fixed-height input visually. */
+#ideas-search::-webkit-search-cancel-button { display: none; }
+
+/* chip rows — project pivot (single-select) and status filter (multi-
+ * select). Identical visual rhythm; the role attributes do the rest.
+ * Wraps when narrow; horizontal padding gives breathing room. */
+.ideas-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ideas-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 9px 3px 10px;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-family: var(--sans);
+  line-height: 1.4;
+  transition: border-color 0.1s, color 0.1s, background 0.1s;
+  white-space: nowrap;
+}
+.ideas-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.ideas-chip.active {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--panel-2);
+}
+.ideas-chip-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--panel);
+  border-radius: 999px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+}
+.ideas-chip.active .ideas-chip-count {
   color: var(--text);
   background: var(--bg);
+}
+
+/* Status chips carry the same hue as their pill counterpart so the chip
+ * row and the card pills read as one system. The active state is the
+ * opt-in: when active, the chip is filled with the status color. */
+.ideas-chip-status.active.status-active {
+  border-color: rgba(127, 179, 158, 0.55);
+  background: var(--keep-soft);
+  color: var(--keep);
+}
+.ideas-chip-status.active.status-incubating {
+  border-color: var(--border-strong);
+  background: var(--panel-2);
+  color: var(--text);
+}
+.ideas-chip-status.active.status-parked {
+  border-color: rgba(196, 160, 108, 0.55);
+  background: var(--borderline-soft);
+  color: var(--borderline);
+}
+.ideas-chip-status.active.status-killed {
+  border-color: rgba(168, 120, 120, 0.55);
+  background: var(--drop-soft);
+  color: var(--drop);
+}
+
+/* sort row — minimal seg control. Two options. */
+.ideas-sort-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.ideas-sort-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.ideas-sort-btn {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 2px 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 3px;
+}
+.ideas-sort-btn:hover { color: var(--text); }
+.ideas-sort-btn.active { color: var(--text); background: var(--panel-2); }
+
+/* body wrapper — holds the filtered card list under the sticky controls. */
+.ideas-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Approvals sub-tab hint — mono, italic, low-volume preamble. */
+.ideas-approvals-hint {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  font-style: italic;
+  padding: 6px 4px 4px;
+  letter-spacing: 0.02em;
+}
+
+/* ─── ideas: empty states ─────────────────────────────
+ * Phase 5: dynamic copy that names the live counts and offers click
+ * targets that adjust the active filters. Never the bare "no results"
+ * because that wastes the moment. */
+.ideas-empty {
+  padding: 28px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ideas-empty-title {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ideas-empty-title code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+.ideas-empty-reveal {
+  font-size: 12.5px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.ideas-empty-action {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--link);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(196, 160, 108, 0.4);
+}
+.ideas-empty-action:hover { text-decoration-color: var(--link); }
+.ideas-empty-action-inline { font-size: inherit; }
+
+/* ─── ideas: redesigned card density ──────────────────
+ * Title-dominant. Mode + status pills inline next to title. Single-line
+ * essence with ellipsis (full text on hover via title attribute). No tags
+ * on card — they live in the detail view. Goal: scan 20+ in seconds. */
+.idea-card-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.idea-card-title-row .idea-title {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.idea-card-pills {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 3px;
+}
+.idea-essence-line {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Parked + killed cards read as deprioritized when the user opts to
+ * include them. They do not disappear — they recede. The graveyard
+ * problem is about findability, not visibility per se. */
+.idea-card.status-parked .idea-title,
+.idea-card.status-parked .idea-essence-line { opacity: 0.7; }
+.idea-card.status-killed .idea-title { text-decoration: line-through; opacity: 0.55; }
+.idea-card.status-killed .idea-essence-line { opacity: 0.5; }
+
+/* ─── idea detail: status action bar ──────────────────
+ * Borrows .gem-actions visual but uses idea-specific buttons (activate /
+ * incubate / park / kill). The current status is highlighted so the user
+ * knows where they are; clicking another moves the idea and surfaces a
+ * toast with undo. */
+.idea-actions { gap: 4px; }
+.idea-status-btn {
+  appearance: none;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.1s, color 0.1s, background 0.1s;
+  text-transform: lowercase;
+}
+.idea-status-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.idea-status-btn.is-current {
+  cursor: default;
+  border-color: var(--border-strong);
+  background: var(--panel-2);
+  color: var(--text);
+}
+.idea-status-btn.is-current.status-active   { color: var(--keep); border-color: rgba(127, 179, 158, 0.45); background: var(--keep-soft); }
+.idea-status-btn.is-current.status-parked   { color: var(--borderline); border-color: rgba(196, 160, 108, 0.45); background: var(--borderline-soft); }
+.idea-status-btn.is-current.status-killed   { color: var(--drop); border-color: rgba(168, 120, 120, 0.45); background: var(--drop-soft); }
+
+/* ─── toast (ephemeral undo notice) ───────────────────
+ * Bottom-center. Slide up + fade in, slide down + fade out. ~8s default;
+ * undo button reverts the action and dismisses immediately. */
+.toast-host {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 1000;
+  pointer-events: none;
+}
+.toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 9px 14px;
+  font-size: 13px;
+  color: var(--text);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.toast.shown {
+  opacity: 1;
+  transform: translateY(0);
+}
+.toast-msg { color: var(--text); }
+.toast-undo {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  color: var(--link);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  padding: 0;
+}
+.toast-undo:hover { color: var(--text); }
+
+@media (prefers-reduced-motion: reduce) {
+  .toast { transition: none; }
+}
+
+/* ============================================================
+ * Session 3 — moments, identity, endings
+ * ============================================================
+ *
+ * Findings as first-class events, gem chip strip, scout-named returns,
+ * pinned error tray, copy buttons. Visual discipline carries from
+ * Session 2: gutter-only severity color, four-state palette, two type
+ * registers. Nothing here introduces new colors or whole-row tints.
+ */
+
+/* Severity gutter is decorative — keep it out of selections so a
+ * user copying a row gets the content, not invisible color blocks. */
+.run-log .log-stripe { user-select: none; -webkit-user-select: none; }
+
+/* Cluster summary affordances are also decorative; the underlying
+ * members carry the real text. user-select:none keeps the "▸ 12 shell
+ * commands · 4s" line out of the clipboard. Members already display:
+ * none when collapsed, so collapsed children stay invisibly excluded. */
+.run-log .cluster-summary,
+.run-log .transient-summary,
+.run-log .scout-summary { user-select: none; -webkit-user-select: none; }
+
+/* ── Findings as first-class events (feature 1) ─────────────
+ * Distinct from a normal row: signal-color gutter (already handled by
+ * data-state="signal"), heavier text weight, hover affordance for the
+ * click-to-detail behavior. No glow, no animation — just a touch more
+ * presence so the eye lands on it. */
+.run-log .log-row.log-row-finding {
+  cursor: pointer;
+}
+.run-log .log-row.log-row-finding .log-content .mono.detail-strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.run-log .log-row.log-row-finding .log-content .narration {
+  color: var(--text);
+}
+.run-log .log-row.log-row-finding:hover .log-stripe {
+  /* Subtle gutter brightening on hover — the only visual signal of the
+   * click affordance. Color stays in the signal family. */
+  background: var(--rh-state-signal);
+  filter: brightness(1.2);
+}
+.run-log .log-row.log-row-finding:focus-visible {
+  outline: 2px solid var(--rh-state-signal);
+  outline-offset: -2px;
+  border-radius: 2px;
+}
+/* Brief flash when a chip click scrolls a finding row into view. */
+@keyframes rh-finding-flash {
+  0%   { background: rgba(85, 154, 255, 0); }
+  20%  { background: rgba(85, 154, 255, 0.18); }
+  100% { background: rgba(85, 154, 255, 0); }
+}
+.run-log .log-row.log-row-flash {
+  animation: rh-finding-flash 1.4s ease-out;
+}
+
+/* ── Found-gems chip strip (feature 2) ──────────────────────
+ * Horizontal strip below the status row. Grows with each finding;
+ * overflows horizontally when there are more chips than fit. The
+ * strip itself doesn't go in the clipboard — it's part of the panel
+ * chrome, not the log content. */
+.run-panel-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.run-panel-chips[hidden] { display: none; }
+.run-panel-chips::-webkit-scrollbar { height: 6px; }
+.run-panel-chips::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+.gem-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 4px 10px 4px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+  max-width: 220px;
+  transition: border-color 80ms ease, color 80ms ease, background 80ms ease;
+}
+.gem-chip:hover {
+  border-color: var(--rh-state-signal);
+  color: var(--text);
+}
+.gem-chip:focus-visible {
+  outline: 2px solid var(--rh-state-signal);
+  outline-offset: 2px;
+}
+.gem-chip-mark {
+  color: var(--rh-state-signal);
+  font-size: 9px;
+  line-height: 1;
+}
+.gem-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Pinned error tray (feature 4) ──────────────────────────
+ * Sits between the status row (or chip strip when present) and the
+ * scrolling log. Out of the scroll region, persistent until dismissed.
+ * Cards stack; alarm color appears only on the left rail of each card,
+ * keeping the tray quiet by default and obeying the gutter-only rule. */
+.run-panel-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.run-panel-errors[hidden] { display: none; }
+
+.run-panel-recent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.run-panel-recent[hidden] { display: none; }
+.run-panel-recent::-webkit-scrollbar { height: 6px; }
+.run-panel-recent::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+.recent-event {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 260px;
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 11px;
+  white-space: nowrap;
+}
+button.recent-event {
+  cursor: pointer;
+}
+button.recent-event:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.recent-event[data-state="signal"] { border-color: rgba(127, 179, 158, 0.3); }
+.recent-event[data-state="alarm"]  { border-color: rgba(196, 96, 96, 0.42); color: #d69a9a; }
+.recent-event-time {
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: 0.65;
+}
+.recent-event-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.error-card {
+  display: grid;
+  grid-template-columns: 3px 1fr;
+  align-items: stretch;
+  background: rgba(228, 90, 90, 0.05);
+  border: 1px solid rgba(228, 90, 90, 0.22);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.error-card::before {
+  content: "";
+  background: var(--rh-state-alarm);
+  grid-column: 1;
+}
+.error-card > * { grid-column: 2; }
+.error-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 4px 12px;
+}
+.error-card-title {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.error-card-time {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.7;
+}
+.error-card-dismiss {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+.error-card-dismiss:hover { color: var(--text); }
+.error-card-body {
+  display: grid;
+  gap: 7px;
+  padding: 0 12px 8px 12px;
+  font-size: 12px;
+  color: var(--rh-state-ink);
+  line-height: 1.45;
+}
+.error-card-section {
+  display: grid;
+  gap: 2px;
+}
+.error-card-section-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--rh-state-alarm);
+}
+.error-card-section-body {
+  color: var(--text);
+}
+.error-card-actions {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px 12px;
+}
+.error-card-action {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.error-card-action:hover { color: var(--text); border-color: var(--text); }
+.error-card-action-strong {
+  color: var(--text);
+  border-color: var(--rh-state-alarm);
+}
+.error-card-raw {
+  margin: 0;
+  padding: 8px 12px 10px 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
   white-space: pre-wrap;
   word-break: break-word;
+  background: rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--border);
 }
-.run-log .log-line {
-  display: block;
-  padding: 1px 0;
+
+/* ── Copy buttons (features 7 + 8) ──────────────────────────
+ * Three ghost buttons in the panel-bar. Quiet by default; the .ghost
+ * style already exists, we just group them so they don't push the
+ * stop/pause/resume controls. */
+.run-panel-copy {
+  display: inline-flex;
+  gap: 4px;
 }
-.run-log .log-line.muted   { color: var(--muted); }
-.run-log .log-line.task    { color: var(--keep); }
-.run-log .log-line.write   { color: var(--borderline); }
-.run-log .log-line.err     { color: #c46060; }
-.run-log .log-line.done    { color: var(--keep); font-weight: 500; }
-.run-log .log-line.say     { color: var(--text); }
-.run-log .log-line.cont    { color: var(--muted); padding-left: 14px; }
-.run-log .log-line.tool    { color: var(--muted); }
+.run-panel-copy-log,
+.run-panel-copy-summary,
+.run-panel-copy-diagnostic {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+.run-panel-copy-log:disabled,
+.run-panel-copy-summary:disabled,
+.run-panel-copy-diagnostic:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+/* When a panel is in historical mode, hide the run-only chip-strip
+ * driven by live state (it still works once events stream in via
+ * /api/runs/<ts>/events — but the strip stays empty for old runs that
+ * never carried CANDIDATE events). The strip auto-hides itself when
+ * empty, so this rule only matters for visual consistency. */
+.run-panel[data-mode="historical"] .run-panel-chips:empty { display: none; }
+
+/* ── Full mode unfolds clusters (Session 3 fix to Session 2 layer) ──
+ * The brief calls Full "every event, with auto-fold still active" —
+ * the summary row stays visible to anchor the cluster, but its members
+ * become visible by default instead of waiting for a click. Balance
+ * still hides them; the click-to-toggle on the summary still works in
+ * either mode. Same treatment for transient-warning members so Full
+ * actually exposes the demoted noise the user opted in to see. */
+.run-log[data-layer="full"] .log-row.cluster-member,
+.run-log[data-layer="full"] .log-row.transient-member,
+.run-log[data-layer="full"] .log-row.scout-member {
+  display: grid;
+}
+/* Render the summary row as visually de-emphasized in Full so the
+ * "12 shell commands" label reads like a header for its members
+ * rather than competing with them for attention. */
+.run-log[data-layer="full"] .log-row.cluster-summary,
+.run-log[data-layer="full"] .log-row.transient-summary,
+.run-log[data-layer="full"] .log-row.scout-summary {
+  opacity: 0.7;
+}

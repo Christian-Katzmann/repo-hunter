@@ -6,21 +6,36 @@
   <title>repo-hunter</title>
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body data-mode="hunts" data-notepad="on">
   <header>
     <div class="brand">repo-hunter</div>
+    <nav class="mode-toggle" aria-label="Mode">
+      <button id="mode-hunts" class="active">hunts</button>
+      <button id="mode-ideas">ideas</button>
+    </nav>
     <button id="new-run-btn" class="cta">+ new run</button>
-    <select id="run-select" aria-label="Select run"></select>
-    <div class="run-stats" id="run-stats"></div>
-    <div id="status-pill" class="status-pill" hidden>
-      <span class="status-text"></span>
+    <div id="run-picker" class="run-picker" role="combobox" aria-expanded="false" aria-haspopup="listbox" aria-label="Select run">
+      <button id="run-picker-trigger" class="run-picker-trigger" type="button" aria-controls="run-picker-popover">
+        <span id="run-picker-trigger-content" class="run-picker-trigger-content"></span>
+      </button>
+      <div id="run-picker-popover" class="run-picker-popover" role="listbox" hidden></div>
+    </div>
+    <div id="ideas-chrome" class="ideas-chrome">
+      <span class="run-stats" id="ideas-count"></span>
     </div>
     <div class="spacer"></div>
     <nav class="tabs" aria-label="View">
       <button id="findings-btn" class="active" data-view="findings">findings</button>
       <button id="shortlist-btn" data-view="shortlist">shortlist</button>
       <button id="approved-btn" data-view="approved">approved</button>
+      <button id="rejected-btn" data-view="rejected">rejected</button>
     </nav>
+    <button id="settings-btn" class="settings-btn" type="button" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"
+              d="M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z M19.4 14.5a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V20a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H4a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V4a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H20a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+      </svg>
+    </button>
   </header>
 
   <main>
@@ -28,19 +43,216 @@
     <section id="detail" aria-label="Detail">
       <div class="empty">Select a gem on the left.</div>
     </section>
+    <!--
+      Notepad drawer — sticky per-gem markdown notes that survive bucket
+      moves and re-runs. Toggleable globally (preference in localStorage);
+      switches to body[data-notepad="off"] when collapsed. Editor is a
+      contenteditable div with Markdown round-trip via marked + turndown
+      so the file on disk stays plain markdown, readable by the
+      repo-hunter-consultant skill and any other tool that walks the tree.
+    -->
+    <aside id="notepad" aria-label="Notepad">
+      <div class="notepad-empty" id="notepad-empty">
+        <div class="notepad-empty-title">notepad</div>
+        <div class="notepad-empty-hint">Pick a gem to write notes.</div>
+      </div>
+      <div class="notepad-body" id="notepad-body" hidden>
+        <header class="notepad-header">
+          <span class="notepad-label">notes</span>
+          <span class="notepad-status" id="notepad-status" aria-live="polite"></span>
+          <button id="notepad-collapse" class="notepad-collapse" type="button" title="Hide notepad (⌘\\)" aria-label="Hide notepad">⇥</button>
+        </header>
+        <div class="notepad-toolbar" role="toolbar" aria-label="Formatting">
+          <button type="button" data-cmd="bold" title="Bold (⌘B)" aria-label="Bold"><b>B</b></button>
+          <button type="button" data-cmd="italic" title="Italic (⌘I)" aria-label="Italic"><i>I</i></button>
+          <span class="notepad-sep" aria-hidden="true"></span>
+          <button type="button" data-cmd="h2" title="Heading">H</button>
+          <button type="button" data-cmd="ul" title="Bullet list" aria-label="Bullet list">•</button>
+          <button type="button" data-cmd="ol" title="Numbered list" aria-label="Numbered list">1.</button>
+          <button type="button" data-cmd="code" title="Inline code" aria-label="Inline code">‹/›</button>
+          <button type="button" data-cmd="quote" title="Quote" aria-label="Quote">”</button>
+          <span class="spacer" aria-hidden="true"></span>
+          <button type="button" data-cmd="clear" title="Clear formatting" aria-label="Clear formatting">⌫</button>
+        </div>
+        <div id="notepad-editor"
+             class="notepad-editor markdown-body"
+             contenteditable="true"
+             spellcheck="true"
+             data-placeholder="Capture a thought… auto-saves to digest/notepads/. Visible to /repo-hunter-consultant."></div>
+        <footer class="notepad-footer">
+          <span id="notepad-stats"></span>
+        </footer>
+      </div>
+    </aside>
+    <!-- floating reopen handle when notepad is collapsed -->
+    <button id="notepad-reopen" class="notepad-reopen" type="button" title="Show notepad (⌘\\)" aria-label="Show notepad" hidden>
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"
+              d="M5 4h11l3 3v13H5V4Z M16 4v3h3 M8 11h8 M8 14.5h8 M8 18h5"/>
+      </svg>
+      <span>notes</span>
+    </button>
   </main>
 
-  <!-- live log panel — visible while a run is in progress -->
-  <div id="run-panel" class="run-panel" hidden>
-    <div class="run-panel-bar">
-      <span class="run-panel-title">
-        <span id="run-panel-config"></span>
-      </span>
-      <span class="spacer"></span>
-      <button id="run-panel-toggle" class="ghost">collapse</button>
-      <button id="cancel-run-btn" class="ghost danger">stop</button>
+  <!--
+    Live log panels — one per backend in flight. When both Claude and
+    Codex hunts are running concurrently, both panels stack here. The
+    wrapper hides itself when neither slot is visible so it doesn't
+    eat layout space at idle.
+  -->
+  <div id="run-panels" class="run-panels" hidden>
+    <div class="run-panels-resize" role="separator" aria-orientation="horizontal" aria-label="Resize log panel" title="Drag to resize"></div>
+    <!--
+      Per-backend run panel template. Slots, top-to-bottom:
+        run-panel-bar       — backend chip, two-line humanist header, control buttons
+        run-panel-ribbon    — phase progression strip
+        run-panel-status    — plain-English headline + heartbeat + scouts + vitals
+        run-log             — the typed event stream
+        run-panel-closer    — completion card (visible only post-EXIT, until dismissed)
+      The bar's controls morph by run state: pause/stop while running, resume
+      when paused, dismiss when historical.
+    -->
+    <div class="run-panel" data-backend="claude" hidden>
+      <div class="run-panel-bar">
+        <span class="run-panel-backend">claude</span>
+        <div class="run-panel-headline-block">
+          <div class="run-panel-headline"></div>
+          <div class="run-panel-meta"></div>
+        </div>
+        <span class="spacer"></span>
+        <!--
+          Layer toggle (Session 2 feature 1). Three densities of log
+          content — Focus (narrative spine), Balance (default), Full
+          (every event). Per-panel; persists per-backend in localStorage.
+          Quiet placement on the bar — it's a setting, not a mode switch.
+        -->
+        <div class="log-layer-toggle" role="radiogroup" aria-label="Log density">
+          <button type="button" class="log-layer-btn" data-layer="focus"   title="Focus — prose, findings, errors, phases">focus</button>
+          <button type="button" class="log-layer-btn" data-layer="balance" title="Balance — focus content + spawns/returns + clustered tools">balance</button>
+          <button type="button" class="log-layer-btn" data-layer="full"    title="Full — every event, with auto-fold still active">full</button>
+        </div>
+        <div class="run-log-find" role="search" aria-label="Find in visible log">
+          <input class="run-log-find-input" type="search" placeholder="find log"
+            autocomplete="off" spellcheck="false" aria-label="Find in visible log rows"
+            title="Search the rows visible in the current density">
+          <span class="run-log-find-count" aria-live="polite"></span>
+          <button type="button" class="run-log-find-step run-log-find-prev"
+            aria-label="Previous log match" title="Previous match">↑</button>
+          <button type="button" class="run-log-find-step run-log-find-next"
+            aria-label="Next log match" title="Next match">↓</button>
+          <button type="button" class="run-log-find-clear"
+            aria-label="Clear log search" title="Clear search">×</button>
+        </div>
+        <!--
+          Copy buttons (Session 3 features 7+8). Two distinct intents:
+          full log (every event, LLM-friendly) and summary (markdown).
+        -->
+        <div class="run-panel-copy" role="group" aria-label="Copy">
+          <button type="button" class="ghost run-panel-copy-log" title="Copy the full event log to clipboard (every event, no folds)">copy log</button>
+          <button type="button" class="ghost run-panel-copy-summary" title="Copy a markdown summary of this run (config + stats + scout breakdown)">copy summary</button>
+          <button type="button" class="ghost run-panel-copy-diagnostic" title="Copy a clean diagnostic snapshot for sharing">copy diagnostic</button>
+        </div>
+        <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
+        <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
+        <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
+        <button class="cta run-panel-resume" type="button" hidden title="Resume this paused run">resume</button>
+      </div>
+      <div class="run-panel-ribbon" role="list" aria-label="Run phases"></div>
+      <div class="run-panel-status">
+        <span class="run-panel-heartbeat" data-state="idle" title="Last update"></span>
+        <span class="run-panel-status-text"></span>
+        <span class="run-panel-activity" aria-live="polite"></span>
+        <span class="spacer"></span>
+        <span class="run-panel-vitals" aria-label="Run vitals"></span>
+      </div>
+      <div class="run-panel-phase-summary" aria-live="polite"></div>
+      <!--
+        Live "found gems" chip strip (Session 3 feature 2). Grows
+        horizontally with each candidate landed; click jumps the log
+        to the corresponding finding row, or deep-links to the gem
+        detail. Hidden until the first chip arrives.
+      -->
+      <div class="run-panel-chips" role="list" aria-label="Found gems" hidden></div>
+      <!--
+        Pinned error tray (Session 3 feature 4). Sits above the log
+        body and outside the scrolling region — errors persist in view
+        until the user dismisses each card. Hidden until the first
+        error arrives.
+      -->
+      <div class="run-panel-errors" role="region" aria-label="Errors" hidden></div>
+      <div class="run-panel-recent" role="list" aria-label="Recent meaningful events" hidden></div>
+      <!--
+        Wrapper holds the scrollable log + the floating scroll-rejoin chip
+        (Session 2 feature 12). The chip sits inside the wrapper so it
+        scrolls *with* the panel chrome, not the log content.
+      -->
+      <div class="run-log-wrap">
+        <div class="run-log" data-layer="balance" tabindex="0"></div>
+        <button type="button" class="run-log-rejoin" hidden aria-live="polite">
+          <span class="rejoin-arrow">↓</span>
+          <span class="rejoin-count">0</span>
+          <span class="rejoin-label">new</span>
+        </button>
+      </div>
+      <div class="run-panel-closer" hidden></div>
     </div>
-    <pre id="run-log" class="run-log"></pre>
+    <div class="run-panel" data-backend="codex" hidden>
+      <div class="run-panel-bar">
+        <span class="run-panel-backend">codex</span>
+        <div class="run-panel-headline-block">
+          <div class="run-panel-headline"></div>
+          <div class="run-panel-meta"></div>
+        </div>
+        <span class="spacer"></span>
+        <div class="log-layer-toggle" role="radiogroup" aria-label="Log density">
+          <button type="button" class="log-layer-btn" data-layer="focus"   title="Focus — prose, findings, errors, phases">focus</button>
+          <button type="button" class="log-layer-btn" data-layer="balance" title="Balance — focus content + spawns/returns + clustered tools">balance</button>
+          <button type="button" class="log-layer-btn" data-layer="full"    title="Full — every event, with auto-fold still active">full</button>
+        </div>
+        <div class="run-log-find" role="search" aria-label="Find in visible log">
+          <input class="run-log-find-input" type="search" placeholder="find log"
+            autocomplete="off" spellcheck="false" aria-label="Find in visible log rows"
+            title="Search the rows visible in the current density">
+          <span class="run-log-find-count" aria-live="polite"></span>
+          <button type="button" class="run-log-find-step run-log-find-prev"
+            aria-label="Previous log match" title="Previous match">↑</button>
+          <button type="button" class="run-log-find-step run-log-find-next"
+            aria-label="Next log match" title="Next match">↓</button>
+          <button type="button" class="run-log-find-clear"
+            aria-label="Clear log search" title="Clear search">×</button>
+        </div>
+        <div class="run-panel-copy" role="group" aria-label="Copy">
+          <button type="button" class="ghost run-panel-copy-log" title="Copy the full event log to clipboard (every event, no folds)">copy log</button>
+          <button type="button" class="ghost run-panel-copy-summary" title="Copy a markdown summary of this run (config + stats + scout breakdown)">copy summary</button>
+          <button type="button" class="ghost run-panel-copy-diagnostic" title="Copy a clean diagnostic snapshot for sharing">copy diagnostic</button>
+        </div>
+        <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
+        <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
+        <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
+        <button class="cta run-panel-resume" type="button" hidden title="Resume this paused run">resume</button>
+      </div>
+      <div class="run-panel-ribbon" role="list" aria-label="Run phases"></div>
+      <div class="run-panel-status">
+        <span class="run-panel-heartbeat" data-state="idle" title="Last update"></span>
+        <span class="run-panel-status-text"></span>
+        <span class="run-panel-activity" aria-live="polite"></span>
+        <span class="spacer"></span>
+        <span class="run-panel-vitals" aria-label="Run vitals"></span>
+      </div>
+      <div class="run-panel-phase-summary" aria-live="polite"></div>
+      <div class="run-panel-chips" role="list" aria-label="Found gems" hidden></div>
+      <div class="run-panel-errors" role="region" aria-label="Errors" hidden></div>
+      <div class="run-panel-recent" role="list" aria-label="Recent meaningful events" hidden></div>
+      <div class="run-log-wrap">
+        <div class="run-log" data-layer="balance" tabindex="0"></div>
+        <button type="button" class="run-log-rejoin" hidden aria-live="polite">
+          <span class="rejoin-arrow">↓</span>
+          <span class="rejoin-count">0</span>
+          <span class="rejoin-label">new</span>
+        </button>
+      </div>
+      <div class="run-panel-closer" hidden></div>
+    </div>
   </div>
 
   <!-- new-run modal -->
@@ -52,12 +264,74 @@
       </div>
 
       <div class="modal-body">
-        <label class="field">
+        <!--
+          Topic field uses <div class="field"> (not <label>) so the
+          inline "save this prompt" checkbox below can have its own
+          <label> without HTML5-illegal nested labels.
+        -->
+        <div class="field topic-field">
           <span class="field-label">Topic</span>
-          <span class="field-hint">What should the agents hunt for? Leave blank for the default skill hunt.</span>
+          <span class="field-hint">What should the agents hunt for? Type <kbd>/</kbd> to pick a saved prompt. Leave blank for the default skill hunt.</span>
           <textarea id="topic" name="topic" rows="2"
-            placeholder="e.g. Rust async patterns · RAG eval methodologies · browser automation"></textarea>
-        </label>
+            placeholder="e.g. Rust async patterns · RAG eval methodologies · browser automation — or type / to browse saved prompts"></textarea>
+          <!--
+            Slash-command popover for curated topic prompts. Opens when
+            the textarea content starts with "/"; the rest of the line
+            after "/" filters the list. Anchored under the textarea so
+            it reads as part of the same field. Stays inside the modal
+            so dismiss-on-outside-click still works correctly.
+          -->
+          <div id="prompt-popover" class="prompt-popover" hidden role="listbox" aria-label="Saved topic prompts">
+            <div class="prompt-list" id="prompt-list"></div>
+            <div class="prompt-empty" id="prompt-empty" hidden>
+              <div class="prompt-empty-line">No saved prompts match.</div>
+              <div class="prompt-empty-hint">Press <kbd>+</kbd> to save the current text as a new prompt.</div>
+            </div>
+            <div class="prompt-foot">
+              <span class="prompt-foot-help">↑↓ to move · ↵ to insert · esc to close</span>
+              <button type="button" id="prompt-add" class="prompt-add" title="New prompt">+ new</button>
+            </div>
+            <!--
+              Inline new-prompt sub-panel. Implemented as a <div>, NOT a
+              <form>, because the parent #new-run-form would swallow a
+              nested <form> tag (HTML disallows nested forms — browsers
+              auto-close the outer one). Submit is handled via the save
+              button + Cmd/Ctrl+Enter inside the textarea.
+            -->
+            <div id="prompt-new-form" class="prompt-new-form" hidden>
+              <span class="prompt-new-label">New prompt</span>
+              <textarea id="prompt-new-text" rows="3"
+                placeholder="Paste or type the prompt the orchestrator should run…"></textarea>
+              <div class="prompt-new-actions">
+                <button type="button" class="ghost" id="prompt-new-cancel">cancel</button>
+                <button type="button" class="cta" id="prompt-new-save">save</button>
+              </div>
+            </div>
+          </div>
+          <!--
+            "Save this prompt for next time" — checked by default. On
+            submit, if checked AND topic is non-empty AND not in slash
+            mode, the form fires a fire-and-forget POST /api/prompts.
+            Server dedupes by exact body and bumps the existing entry
+            to the top, so the picker self-organizes by recency. The
+            checkbox resets to checked every time the modal opens.
+          -->
+          <label class="topic-save-row">
+            <input type="checkbox" id="topic-save" checked />
+            <span>Save this prompt for next time</span>
+          </label>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Backend</span>
+          <span class="field-hint">Choose the agent runtime for this hunt.</span>
+          <div class="seg backend-seg" role="radiogroup" aria-label="Backend">
+            <input type="radio" name="backend" value="claude" id="backend-claude" checked>
+              <label for="backend-claude">Claude<small>current</small></label>
+            <input type="radio" name="backend" value="codex" id="backend-codex">
+              <label for="backend-codex">Codex<small>safe stack</small></label>
+          </div>
+        </div>
 
         <div class="field">
           <span class="field-label">Depth</span>
@@ -77,12 +351,16 @@
           <span class="field-hint">Cost vs. quality tradeoff for the subagents.</span>
           <div class="seg" role="radiogroup" aria-label="Preset">
             <input type="radio" name="preset" value="light" id="preset-light">
-              <label for="preset-light">light<small>haiku</small></label>
+              <label for="preset-light">light<small>fast</small></label>
             <input type="radio" name="preset" value="balanced" id="preset-balanced" checked>
-              <label for="preset-balanced">balanced<small>haiku + opus</small></label>
+              <label for="preset-balanced">balanced<small>quality</small></label>
             <input type="radio" name="preset" value="heavy" id="preset-heavy">
-              <label for="preset-heavy">heavy<small>sonnet + opus</small></label>
+              <label for="preset-heavy">heavy<small>deep</small></label>
           </div>
+        </div>
+
+        <div class="run-safety-note">
+          Viewer-launched hunts are capped at $10 and protected by the running-hunt quit dialog.
         </div>
       </div>
 
@@ -93,7 +371,60 @@
     </form>
   </dialog>
 
+  <!--
+    Settings modal — sidebar nav + content. Today's only pane is "Prompts"
+    (the orchestrator hunt templates). The sidebar exists from day one so
+    new panes (models, paths, etc.) drop in without a layout reshuffle.
+    Each pane owns its own Save / Reset buttons in the modal footer; we
+    swap them in/out per pane rather than running a generic toolbar.
+  -->
+  <dialog id="settings-modal" class="modal settings-modal" aria-label="Settings">
+    <div class="modal-header">
+      <h2>settings</h2>
+      <button type="button" class="modal-close" aria-label="Close">×</button>
+    </div>
+    <div class="settings-body">
+      <nav class="settings-nav" aria-label="Settings sections">
+        <button type="button" class="settings-nav-item is-active" data-pane="prompts">Prompts</button>
+      </nav>
+      <section class="settings-content">
+        <!-- Prompts pane: edit live orchestrator hunt template per backend -->
+        <div class="settings-pane is-active" data-pane="prompts">
+          <div class="settings-pane-head">
+            <div>
+              <h3>Hunt prompt</h3>
+              <p class="settings-pane-hint">
+                The instructions the orchestrator runs when you start a hunt.
+                Edits here change the live template on disk
+                (<code id="prompts-path">orchestrator/hunt.md</code>) and apply
+                to the next hunt you start.
+              </p>
+            </div>
+            <div class="seg backend-seg" role="radiogroup" aria-label="Backend">
+              <input type="radio" name="settings-backend" value="claude" id="settings-backend-claude" checked>
+                <label for="settings-backend-claude">Claude</label>
+              <input type="radio" name="settings-backend" value="codex" id="settings-backend-codex">
+                <label for="settings-backend-codex">Codex</label>
+            </div>
+          </div>
+          <textarea id="prompts-editor" class="prompts-editor" spellcheck="false"
+            placeholder="Loading…"></textarea>
+          <div class="prompts-status" id="prompts-status" aria-live="polite"></div>
+        </div>
+      </section>
+    </div>
+    <div class="modal-footer settings-footer">
+      <span class="settings-footer-meta" id="settings-footer-meta"></span>
+      <span class="spacer"></span>
+      <button type="button" class="ghost" id="prompts-reset" title="Restore from snapshot (or git HEAD)">reset</button>
+      <button type="button" class="cta" id="prompts-save" disabled>save</button>
+    </div>
+  </dialog>
+
   <script src="https://cdn.jsdelivr.net/npm/marked@13/marked.min.js"></script>
+  <!-- HTML → Markdown for round-tripping the contenteditable notepad to a
+       readable .md file on disk. Pinned to a known-good version. -->
+  <script src="https://cdn.jsdelivr.net/npm/turndown@7.2.0/dist/turndown.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

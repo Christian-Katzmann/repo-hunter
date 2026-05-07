@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "risks": [
+    {
+      "id": "hunt-cli-bypasses-budget-cap",
+      "area": "hunt entry point",
+      "paths": ["orchestrator/start-nightly.sh", "viewer/server.mjs:29", "viewer/server.mjs:551"],
+      "risk": "The CLI path (`orchestrator/start-nightly.sh` → `claude \"$(cat orchestrator/hunt.md)\"`) does NOT pass `--max-budget-usd` to claude. The viewer path does ($10 cap). An agent told to 'kick off a hunt to test' may pick CLI and there is nothing capping spend.",
+      "required_behavior": "Use hunt-viewer (POST /api/runs/new) by default. Use hunt-cli only when the viewer is unavailable, and only with explicit user approval.",
+      "approval": "human_required",
+      "evidence": ["viewer/server.mjs line 551 'max-budget-usd'", "orchestrator/start-nightly.sh line 44"]
+    },
+    {
+      "id": "in-progress-marker-load-bearing",
+      "area": "wrapper-server contract",
+      "paths": ["viewer/server.mjs", "state/in-progress.<backend>.json (ephemeral, one per active backend)", "scripts/wrapper.swift"],
+      "risk": "The Node server writes `state/in-progress.<backend>.json` on hunt start and deletes it on exit (one file per backend, since Claude and Codex hunts can run concurrently). The appified wrapper.swift scans these on Cmd+Q to surface the 'hunt(s) running' dialog. Removing or skipping these writes means accidental Cmd+Q during a 30-min hunt silently SIGTERMs the orchestrator and the run is lost.",
+      "required_behavior": "Do not remove the writeInProgressMarker/clearInProgressMarker calls in viewer/server.mjs (one pair per active backend). Do not start a hunt by spawning claude/codex directly without writing the marker.",
+      "approval": "human_required",
+      "evidence": ["viewer/server.mjs writeInProgressMarker / clearInProgressMarker", "~/Dev/skills/repo-hunter/SKILL.md core principle #5"]
+    },
+    {
+      "id": "concurrent-writers-corrupt-wal",
+      "area": "state DB",
+      "paths": ["state/findings.db", "state/findings.db-wal", "viewer/server.mjs"],
+      "risk": "SQLite WAL mode is enabled (state/init.sh:21). WAL handles two concurrent writers correctly when each uses INSERT OR IGNORE on the gems UNIQUE constraint (the orchestrator prompts encode this race-safe pattern). What WAL does NOT survive is unrelated processes (a CLI hunt or hand-run sqlite session) writing while the viewer's hunts are in flight — the per-backend activeRuns Map only tracks viewer-spawned hunts.",
+      "required_behavior": "Never run hunt-cli while the viewer has any hunts running. The per-backend activeRuns guard prevents two viewer-spawned hunts of the same backend; it does NOT prevent CLI-direct DB writes during a hunt.",
+      "approval": "advisory",
+      "evidence": ["state/init.sh line 21 'PRAGMA journal_mode = WAL'", "orchestrator/hunt.md 'INSERT OR IGNORE' race-safe dedup section"]
+    },
+    {
+      "id": "desktop-install-writes-outside-repo",
+      "area": "desktop bundling",
+      "paths": ["~/Desktop/MyApps/", "scripts/desktop-install.sh"],
+      "risk": "`npm run desktop:install` copies the .app bundle to `~/Desktop/MyApps/` and refreshes the Dock. This writes outside the repo and modifies user-level UI state.",
+      "required_behavior": "Run only after a successful desktop:build and only when the user expects to see Dock changes. Owned by the appify skill — defer architectural changes there.",
+      "approval": "advisory",
+      "evidence": ["scripts/desktop-install.sh"]
+    },
+    {
+      "id": "baked-project-root-drifts",
+      "area": "desktop bundle",
+      "paths": ["desktop/Repo Hunter.app/Contents/MacOS/run"],
+      "risk": "PROJECT_ROOT is baked as an absolute path at desktop:build time. Moving or renaming the repo silently breaks the .app — the launcher fires an alert but the user may not connect it to the move.",
+      "required_behavior": "After moving the repo, re-run desktop:build then desktop:install. The verification probe `appify-bake-check` catches drift.",
+      "approval": "advisory",
+      "evidence": ["scripts/run-template.sh line 33 'PROJECT_ROOT=__PROJECT_ROOT__'"]
+    },
+    {
+      "id": "do-not-lift-same-backend-guard",
+      "area": "concurrency",
+      "paths": ["viewer/server.mjs"],
+      "risk": "The per-backend activeRuns guard rejects a second hunt of an already-running backend with a 409. One Claude + one Codex IS allowed (they share GitHub rate budgets but not provider rate budgets, and the server keys all per-run state by backend). Lifting the same-backend guard lets two same-backend hunts hammer GitHub burst-shaping AND breaks the in-progress marker contract.",
+      "required_behavior": "Do not allow two activeRuns entries for the same backend. Cross-backend (Claude + Codex) is fine.",
+      "approval": "advisory",
+      "evidence": ["~/Dev/skills/repo-hunter/SKILL.md anti-pattern: 'Don't run two hunts of the same backend at once'"]
+    },
+    {
+      "id": "do-not-drop-verbose-flag",
+      "area": "claude spawn",
+      "paths": ["viewer/server.mjs:547-548"],
+      "risk": "`--verbose` is required by `--output-format=stream-json`. Dropping `--verbose` silently produces useless output (no streamed events).",
+      "required_behavior": "Keep `--verbose` paired with `--output-format stream-json` in the claude spawn args.",
+      "approval": "advisory",
+      "evidence": ["viewer/server.mjs comment 'required by --output-format=stream-json'", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+    },
+    {
+      "id": "do-not-string-concat-sql",
+      "area": "DB writes",
+      "paths": ["viewer/server.mjs:176"],
+      "risk": "Single quotes in titles/summaries break naive string-concat SQL. The `sq()` helper does the `''` escape correctly. New SQL written without it will eventually corrupt or fail on a real-world title.",
+      "required_behavior": "Use `sq()` for every string literal in SQL. Do not introduce a new escape pattern.",
+      "approval": "advisory",
+      "evidence": ["viewer/server.mjs line 176 sq() definition", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+    },
+    {
+      "id": "do-not-add-wave-3",
+      "area": "orchestrator architecture",
+      "paths": ["orchestrator/hunt.md"],
+      "risk": "Recursive re-planning beyond wave 2 invites runaway runs and budget blowups. If wave 2 isn't producing enough, the answer is to tune queries and the gem profile, not depth.",
+      "required_behavior": "Two-pass adaptive hunt + optional graph-walk depth (DEPTH=deep) is the cap. Do not add a third wave.",
+      "approval": "advisory",
+      "evidence": ["~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+    },
+    {
+      "id": "do-not-generalize-buckets",
+      "area": "viewer DB schema",
+      "paths": ["state/init.sh", "viewer/server.mjs", "viewer/app.js"],
+      "risk": "The bucket vocabulary encodes a triage workflow: `shortlist` → `approved` for the positive curation arc, plus `rejected` for already-considered dismissals (negative evidence so gems aren't re-evaluated each run). Generalizing to `open`/`closed` or adding a fourth bucket loses this; the dashboard becomes a generic list, not a workflow.",
+      "required_behavior": "Don't rename the three buckets, and don't add a fourth without a real curation reason. Any change must update state/init.sh CHECK constraint, viewer/server.mjs validators (getBucketGems + setGemStatus), and viewer/app.js (VIEWS array, BUCKET_META, tab buttons) in lockstep.",
+      "approval": "advisory",
+      "evidence": ["state/init.sh CHECK constraint on gem_status.status", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+    },
+    {
+      "id": "stray-stderr-files-at-root",
+      "area": "repo hygiene",
+      "paths": ["./50", "./100", "./200", "./400", "./500", "./2024-01-01"],
+      "risk": "These are stderr captures from `gh search code` with bad numeric/date arguments — accidental redirections. They confuse cold agents and may end up committed.",
+      "required_behavior": "Delete on sight. The .gitignore now ignores the pattern; the verification probe paths-no-junk catches new ones.",
+      "approval": "advisory",
+      "evidence": ["file contents read 2026-05-03", "found at repo root, not in .gitignore at audit time"]
+    }
+  ],
+  "dangerous_command_patterns": [
+    "orchestrator/start-nightly.sh",
+    "claude \"$(cat orchestrator/hunt.md)\"",
+    "rm state/findings.db",
+    "rm -rf digest/runs",
+    "desktop:install",
+    "desktop:quit"
+  ]
+}

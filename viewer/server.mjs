@@ -2,22 +2,45 @@
 // Reads digest/runs/ and exposes a small JSON API. No npm deps.
 //
 // Endpoints:
-//   GET  /api/runs                       → list of run summaries
+//   GET  /api/runs                       → list of run summaries (in-progress runs first)
 //   GET  /api/runs/:ts                   → full manifest with gem details merged in
+//   DELETE /api/runs/:ts                 → wipe run folder + run-scoped DB rows (gems table preserved)
 //   GET  /api/runs/:ts/gems/:id          → { meta, content, notes, status? } for one gem
 //   GET  /api/runs/:ts/synthesis         → synthesis.md text
-//   POST /api/runs/new                   → kick off a new hunt run
-//   GET  /api/runs/current               → current-run status (idle | running)
-//   GET  /api/runs/stream                → SSE: live log lines from the running hunt
-//   DELETE /api/runs/current             → cancel the running hunt
-//   GET  /api/buckets/:bucket            → cross-run gems in 'shortlist' or 'approved'
-//   POST /api/gems/status                → { source_key, status, note? } — set bucket
+//   POST /api/runs/new                   → kick off a new hunt run (rejects same-backend conflict with 409)
+//   GET  /api/runs/current               → { runs: { claude: …|null, codex: …|null } } — per-backend run state
+//   GET  /api/runs/stream                → SSE: live log lines (each event tagged with `backend`)
+//   DELETE /api/runs/current?backend=…   → cancel that backend's run (omit ?backend= to cancel the first running)
+//   GET  /api/buckets/:bucket?run=:ts    → gems in 'shortlist' | 'approved' | 'rejected' for that run
+//   GET  /api/approved-gems              → cross-run aggregation of every approved gem (ideas mode)
+//   POST /api/gems/status                → { source_key, run_ts, status, note? } — set bucket
+//
+// Ideas-mode endpoints (sibling library to reuse-kit, app-native curation):
+//   GET    /api/ideas[?status=&mode=&project=&skill=&source_gem=]  → list ideas with their tags
+//   POST   /api/ideas                                              → create idea ({title, essence?, source_gem?, mode?, status?, tags?, body?})
+//   GET    /api/ideas/:id                                          → idea detail with tags + body markdown
+//   PATCH  /api/ideas/:id                                          → update any subset of fields; tags replaces all
+//   DELETE /api/ideas/:id                                          → delete idea, cascade tags, remove body file
+//
+// Per-gem notepad endpoints (sticky across runs + buckets, keyed to gems.id):
+//   GET    /api/gems/notepad?source_key=...   → { source_key, body, updated_at, words }
+//   PUT    /api/gems/notepad                  → { source_key, body } → { ok, updated_at, words }
+//
+// Curated topic prompts — slash-command picker store (state/topic-prompts.json):
+//   GET    /api/prompts            → list { prompts: [...] }
+//   POST   /api/prompts            → { label?, prompt, source? } → created prompt
+//   DELETE /api/prompts/:id        → { deleted: true }
+//
+// Settings → Prompts pane (live orchestrator hunt templates):
+//   GET    /api/settings/prompts/:backend         → { backend, path, content, has_snapshot, has_git }
+//   PUT    /api/settings/prompts/:backend         → { content } → same shape (snapshots on first save)
+//   POST   /api/settings/prompts/:backend/reset   → restore snapshot (else git HEAD)
+//
 // Static files (index.html, style.css, app.js) served from this directory.
 
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import url from 'node:url';
 import { spawn, execSync } from 'node:child_process';
 
 const PORT = parseInt(process.env.PORT ?? '5050', 10);
@@ -25,9 +48,41 @@ const VIEWER = import.meta.dirname;
 const ROOT = path.resolve(VIEWER, '..');
 const DIGEST = path.join(ROOT, 'digest', 'runs');
 const HUNT_MD = path.join(ROOT, 'orchestrator', 'hunt.md');
+const HUNT_CODEX_MD = path.join(ROOT, 'orchestrator', 'hunt.codex.md');
 const DB_PATH = path.join(ROOT, 'state', 'findings.db');
+const IDEAS_DIR = path.join(ROOT, 'digest', 'ideas');
+// Per-gem user notepads — markdown bodies keyed by gems.id. Sticky across
+// runs and buckets: a gem's notepad is the same file whether the gem is in
+// findings, shortlist, approved, rejected, or surfacing in ideas mode.
+// Sits next to digest/ideas/ so the consultant skill can read both.
+const NOTEPADS_DIR = path.join(ROOT, 'digest', 'notepads');
+// Curated topic prompts — a small JSON store the slash-command picker
+// reads from. Skills can write to this file directly to seed the user's
+// menu with hunt ideas (`source: "skill"`).
+const PROMPTS_PATH = path.join(ROOT, 'state', 'topic-prompts.json');
+// Pool of ordinary, mostly short names handed out one-per-scout-spawn for
+// each run. The list lives in a checked-in JSON file so adding/removing
+// names is a one-line edit, and the pool is large enough that collisions
+// inside a single run are essentially impossible.
+const SCOUT_NAMES_PATH = path.join(ROOT, 'state', 'scout-names.json');
+// Settings → Prompts pane edits the live orchestrator templates. On a user's
+// first save we copy the existing on-disk file into here, so "Reset" can roll
+// back to "what it was before I started fiddling." If the snapshot is missing
+// (never saved before, or the user nuked the dir), Reset falls back to the
+// git HEAD version of the file. hunt.codex.md is currently untracked so it
+// has no git fallback — the UI handles that case by disabling Reset.
+const PROMPT_SNAPSHOTS_DIR = path.join(ROOT, 'state', 'prompt-snapshots');
+const ORCHESTRATOR_PROMPT_FILES = {
+  claude: { abs: HUNT_MD,       rel: 'orchestrator/hunt.md' },
+  codex:  { abs: HUNT_CODEX_MD, rel: 'orchestrator/hunt.codex.md' },
+};
+const VALID_IDEA_MODES    = new Set(['adopt', 'extract', 'distill', 'resurrect']);
+const VALID_IDEA_STATUSES = new Set(['incubating', 'active', 'parked', 'killed']);
+const VALID_TAG_KINDS     = new Set(['project', 'skill']);
 const MAX_BUDGET_USD = '10';
+const CODEX_RUN_TIMEOUT_MS = 50 * 60 * 1000;
 const LOG_BUFFER_LIMIT = 600;
+const VALID_BACKENDS = new Set(['claude', 'codex']);
 
 const send = (res, status, body, ct = 'application/json') => {
   res.writeHead(status, {
@@ -42,25 +97,35 @@ const safeRead = (p) => fs.readFile(p, 'utf-8').catch(() => null);
 async function listRuns() {
   const dirs = await fs.readdir(DIGEST).catch(() => []);
   const runs = [];
+  const backendByRun = getRunBackendMap();
+  const nicknameByRun = getRunNicknameMap();
+  const topicByRun = getRunTopicMap();
 
-  // In-progress run, if any, sits at the top so the dropdown shows it.
-  if (currentRun) {
-    const runId = await detectRunId();
+  // In-progress runs (one per backend max) sit at the top of the list so the
+  // dropdown surfaces them. Sorted by startedAt desc so the most-recently-
+  // launched is on top.
+  const inFlight = [...activeRuns.values()].sort(
+    (a, b) => new Date(b.startedAt) - new Date(a.startedAt)
+  );
+  for (const r of inFlight) {
     runs.push({
-      timestamp: runId || 'pending',
+      timestamp: r.runId || 'pending',
       version: 'in-progress',
       in_progress: true,
-      config: currentRun.config,
+      config: r.config,
+      backend: r.config?.backend || 'claude',
+      nickname: null,
       gems_kept: 0,
       gems_borderline: 0,
       gems_duplicate: 0,
       synthesis_written: false,
     });
   }
+  const inFlightIds = new Set(inFlight.map((r) => r.runId).filter(Boolean));
 
   for (const d of dirs.sort().reverse()) {
-    // Skip if this dir is the in-progress run (already added above).
-    if (currentRun && runs[0]?.timestamp === d) continue;
+    // Skip if this dir matches any in-progress run (already added above).
+    if (inFlightIds.has(d)) continue;
     const m = await safeRead(path.join(DIGEST, d, 'manifest.json'));
     if (!m) {
       // Folder exists but no manifest — failed/incomplete run. Surface so
@@ -73,6 +138,9 @@ async function listRuns() {
         gems_borderline: 0,
         gems_duplicate: 0,
         synthesis_written: false,
+        backend: backendByRun[d] || 'claude',
+        nickname: nicknameByRun[d] || null,
+        topic: topicByRun[d] || null,
         log_present: !!(await safeRead(path.join(DIGEST, d, 'run.log'))),
       });
       continue;
@@ -86,6 +154,9 @@ async function listRuns() {
         gems_borderline: manifest.gems_borderline ?? 0,
         gems_duplicate: manifest.gems_duplicate ?? 0,
         synthesis_written: !!manifest.synthesis_written,
+        backend: manifest.backend || backendByRun[d] || 'claude',
+        nickname: manifest.nickname || nicknameByRun[d] || null,
+        topic: topicByRun[d] || null,
       });
     } catch {}
   }
@@ -97,6 +168,20 @@ async function getRun(ts) {
   if (!m) return null;
   const manifest = JSON.parse(m);
   manifest.timestamp ||= ts;
+  manifest.backend ||= getRunBackend(ts) || 'claude';
+  // Nickname: prefer manifest's value (if synthesizer wrote it there);
+  // fall back to the runs-table entry (orchestrator's UPDATE after synth).
+  if (!manifest.nickname) {
+    const row = dbQuery(`SELECT nickname FROM runs WHERE id = ${sq(ts)};`)[0];
+    if (row?.nickname) manifest.nickname = row.nickname;
+  }
+  // Topic: only on the runs row (never written into the manifest by the
+  // orchestrator). Filter out the 'skills-hunt' default sentinel — it's
+  // not a real prompt, just the fallback when the user typed nothing.
+  if (!manifest.topic) {
+    const row = dbQuery(`SELECT topic FROM runs WHERE id = ${sq(ts)};`)[0];
+    if (row?.topic && row.topic !== 'skills-hunt') manifest.topic = row.topic;
+  }
 
   // Merge per-gem meta.json fields + source_key (used for status lookup).
   for (const gem of manifest.gems || []) {
@@ -118,7 +203,9 @@ async function getRun(ts) {
     }
   }
 
-  // Single batch query: pull all bucket statuses for this run's gems.
+  // Single batch query: pull bucket statuses for this run's gems, scoped
+  // to this run only (per-run buckets — a different run's curation of the
+  // same source_key doesn't bleed into this view).
   const sourceKeys = (manifest.gems || [])
     .map((g) => g.source_key)
     .filter(Boolean);
@@ -127,7 +214,7 @@ async function getRun(ts) {
     const rows = dbQuery(
       `SELECT g.source_key, gs.status, gs.changed_at
        FROM gems g JOIN gem_status gs ON g.id = gs.gem_id
-       WHERE g.source_key IN (${inList});`
+       WHERE g.source_key IN (${inList}) AND gs.run_id = ${sq(ts)};`
     );
     const byKey = Object.fromEntries(rows.map((r) => [r.source_key, r]));
     for (const gem of manifest.gems || []) {
@@ -144,6 +231,17 @@ async function getRun(ts) {
   const usage = getRunUsage(ts);
   if (usage) manifest.usage = usage;
 
+  // Paused sentinel — set by pauseRun(), cleared by resumeRun(). Surfaces
+  // the resume affordance on the run page across reloads.
+  const pausedRaw = await safeRead(path.join(DIGEST, ts, 'paused.json'));
+  if (pausedRaw) {
+    try { manifest.paused = JSON.parse(pausedRaw); } catch {}
+  }
+
+  // Per-gem notepad indicator — sticky across runs/buckets, so the dot
+  // shows wherever a noted gem appears.
+  await decorateGemsWithNotepadFlag(manifest.gems);
+
   return manifest;
 }
 
@@ -155,19 +253,24 @@ async function getGem(ts, id) {
   const sourceKey = meta.source ? `${meta.source.repo}:${meta.source.path}` : null;
   let status = null;
   if (sourceKey) {
+    // Per-run scope — only this run's status, not a sibling run's curation.
     const rows = dbQuery(
       `SELECT gs.status, gs.changed_at, gs.note
        FROM gems g JOIN gem_status gs ON g.id = gs.gem_id
-       WHERE g.source_key = ${sq(sourceKey)};`
+       WHERE g.source_key = ${sq(sourceKey)} AND gs.run_id = ${sq(ts)};`
     );
     if (rows.length) status = rows[0];
   }
+  // Per-gem notepad — same body across whichever run/bucket surfaces it.
+  const notepad = await getNotepad(sourceKey);
   return {
     meta,
     content: (await safeRead(path.join(dir, 'content.md'))) || '',
     notes: (await safeRead(path.join(dir, 'notes.md'))) || '',
     source_key: sourceKey,
+    run_ts: ts,
     status,
+    notepad,
   };
 }
 
@@ -203,82 +306,996 @@ function dbExec(sql) {
   }
 }
 
+function getRunBackendMap() {
+  const rows = dbQuery(`SELECT id, COALESCE(backend, 'claude') AS backend FROM runs;`);
+  return Object.fromEntries(rows.map((r) => [r.id, r.backend || 'claude']));
+}
+
+function getRunBackend(runId) {
+  const row = dbQuery(
+    `SELECT COALESCE(backend, 'claude') AS backend FROM runs WHERE id = ${sq(runId)};`
+  )[0];
+  return row?.backend || null;
+}
+
+function getRunNicknameMap() {
+  // Nickname is the synthesizer's evocative short-tag for a completed run.
+  // Returned alongside backend so the UI can render dropdown rows as
+  // memorable names instead of raw timestamps. NULL for runs without one.
+  const rows = dbQuery(`SELECT id, nickname FROM runs WHERE nickname IS NOT NULL;`);
+  return Object.fromEntries(rows.map((r) => [r.id, r.nickname]));
+}
+
+function getRunTopicMap() {
+  // The user-typed prompt that drove each hunt. Used to surface a
+  // collapsible topic row at the top of the gem list. The default
+  // 'skills-hunt' sentinel and NULL both mean "no real prompt"; the UI
+  // hides the row in those cases, so they're filtered out here.
+  const rows = dbQuery(
+    `SELECT id, topic FROM runs WHERE topic IS NOT NULL AND topic != 'skills-hunt';`
+  );
+  return Object.fromEntries(rows.map((r) => [r.id, r.topic]));
+}
+
+// Parse the topic out of a run.log header. Header format (set by
+// persistRunLogs):
+//   # Repo Hunter run log — <ts>
+//   # config: backend=<b> topic=<t> depth=<d> preset=<p>
+//   # captured: <iso>
+//   # ------------------------------------------------------------
+// The topic value can contain newlines (multi-line prompts), which
+// breaks the one-line `key=value` shape — the trailing ` depth=<d>
+// preset=<p>` ends up appended to the topic's last line. So the parser
+// scans from `topic=` until it hits `# captured:` (the next header
+// directive), then strips a trailing ` depth=… preset=…` if present.
+// Returns null if no topic could be extracted.
+function parseTopicFromRunLog(content) {
+  if (!content) return null;
+  const configIdx = content.indexOf('# config:');
+  if (configIdx === -1) return null;
+  const topicMarker = 'topic=';
+  const topicIdx = content.indexOf(topicMarker, configIdx);
+  if (topicIdx === -1) return null;
+  const start = topicIdx + topicMarker.length;
+  // End at the next directive line (`\n# captured:` or `\n# ----`),
+  // whichever comes first.
+  const endCaptured = content.indexOf('\n# captured:', start);
+  const endRule     = content.indexOf('\n# ---',      start);
+  const candidates  = [endCaptured, endRule].filter((n) => n !== -1);
+  const end         = candidates.length ? Math.min(...candidates) : content.length;
+  let topic = content.slice(start, end).trim();
+  // Strip trailing ` depth=<d> preset=<p>` if present (one-line case
+  // and trailing-tail-of-multi-line case both look the same).
+  topic = topic.replace(/\s*depth=\S+\s+preset=\S+\s*$/, '').trim();
+  if (!topic || topic === '?') return null;
+  return topic;
+}
+
+// Backfill `runs.topic` from run.log for any run whose row has NULL
+// topic but whose folder still has a parseable run.log. One pass at
+// startup; subsequent reads hit the DB only. Idempotent.
+async function backfillRunTopics() {
+  let nullRows;
+  try {
+    nullRows = dbQuery(`SELECT id FROM runs WHERE topic IS NULL;`);
+  } catch {
+    return;
+  }
+  for (const { id } of nullRows) {
+    const log = await safeRead(path.join(DIGEST, id, 'run.log'));
+    if (!log) continue;
+    const topic = parseTopicFromRunLog(log);
+    if (!topic) continue;
+    try {
+      dbExec(`UPDATE runs SET topic = ${sq(topic)} WHERE id = ${sq(id)};`);
+    } catch (e) {
+      console.error(`backfillRunTopics: ${id} failed:`, e.message);
+    }
+  }
+}
+
 // ─── bucket queries ────────────────────────────────────────────────
 
-async function getBucketGems(bucket) {
-  if (!['shortlist', 'approved'].includes(bucket)) return [];
+async function getBucketGems(bucket, runId) {
+  if (!['shortlist', 'approved', 'rejected'].includes(bucket)) return [];
+  if (!runId) return [];
 
   const rows = dbQuery(`
     SELECT g.id, g.source_key, g.title, g.url, g.tier, g.flavor,
            g.ecosystem, g.language, g.domain, g.best_confidence, g.best_run,
-           gs.status, gs.changed_at AS status_changed_at, gs.note AS status_note
+           gs.status, gs.run_id, gs.changed_at AS status_changed_at, gs.note AS status_note
     FROM gems g
     JOIN gem_status gs ON g.id = gs.gem_id
-    WHERE gs.status = ${sq(bucket)}
+    WHERE gs.status = ${sq(bucket)} AND gs.run_id = ${sq(runId)}
     ORDER BY gs.changed_at DESC;
   `);
+  if (!rows.length) return rows;
 
-  // for each row, locate the gem in its run's manifest to get summary +
-  // the per-run gem id (NNN), so the UI can deep-link to its detail view.
+  // The bucket is per-run, so all rows belong to the same manifest. Read
+  // it once, then attach per-row {run_ts, gem_id_in_run, rank, verdict,
+  // summary, confidence} for the UI's detail link + card content.
+  const manifestRaw = await safeRead(path.join(DIGEST, runId, 'manifest.json'));
+  if (!manifestRaw) return rows;
+  let manifest;
+  try { manifest = JSON.parse(manifestRaw); } catch { return rows; }
+
+  const byUrl = Object.fromEntries(
+    (manifest.gems || []).map((g) => [g.url, g])
+  );
   for (const row of rows) {
-    if (!row.best_run) continue;
-    const manifestRaw = await safeRead(path.join(DIGEST, row.best_run, 'manifest.json'));
-    if (!manifestRaw) continue;
-    try {
-      const m = JSON.parse(manifestRaw);
-      // match by url (gh blob URL is unique per gem)
-      const inManifest = (m.gems || []).find((g) => g.url === row.url);
-      if (!inManifest) continue;
-      row.run_ts = row.best_run;
-      row.gem_id_in_run = inManifest.id;
-      row.rank = inManifest.rank;
-      row.verdict = inManifest.verdict;
-      // load summary + confidence from meta.json
-      const metaRaw = await safeRead(
-        path.join(DIGEST, row.best_run, 'gems', inManifest.id, 'meta.json')
-      );
-      if (metaRaw) {
+    const inManifest = byUrl[row.url];
+    if (!inManifest) continue;
+    row.run_ts = runId;
+    row.gem_id_in_run = inManifest.id;
+    row.rank = inManifest.rank;
+    row.verdict = inManifest.verdict;
+    const metaRaw = await safeRead(
+      path.join(DIGEST, runId, 'gems', inManifest.id, 'meta.json')
+    );
+    if (metaRaw) {
+      try {
         const meta = JSON.parse(metaRaw);
         row.summary = meta.summary;
         row.confidence = meta.confidence;
-      }
-    } catch {}
+      } catch {}
+    }
   }
+  await decorateGemsWithNotepadFlag(rows);
   return rows;
 }
 
-function setGemStatus(sourceKey, status, note) {
-  // status === null/undefined/empty → remove from any bucket
+async function getApprovedGemsCrossRun() {
+  // Cross-run aggregation of every gem in the 'approved' bucket across ALL
+  // runs. Used by the ideas mode to surface what's been committed-to-keep
+  // regardless of which hunt found it. A gem approved in two different runs
+  // returns once (most recent approval wins) so the user doesn't see dupes.
+  const rows = dbQuery(`
+    SELECT g.id, g.source_key, g.title, g.url, g.tier, g.flavor,
+           g.ecosystem, g.language, g.domain, g.best_confidence,
+           gs.run_id, gs.changed_at AS status_changed_at, gs.note AS status_note,
+           'approved' AS status
+    FROM gems g
+    JOIN gem_status gs ON g.id = gs.gem_id
+    JOIN (
+      SELECT gem_id, MAX(changed_at) AS max_at
+      FROM gem_status
+      WHERE status = 'approved'
+      GROUP BY gem_id
+    ) latest ON latest.gem_id = gs.gem_id AND latest.max_at = gs.changed_at
+    WHERE gs.status = 'approved'
+    ORDER BY gs.changed_at DESC;
+  `);
+  if (!rows.length) return rows;
+
+  // Each row's run_id may point at a different manifest. Cache reads.
+  const manifestCache = {};
+  async function loadManifest(runId) {
+    if (manifestCache[runId] !== undefined) return manifestCache[runId];
+    const raw = await safeRead(path.join(DIGEST, runId, 'manifest.json'));
+    let m = null;
+    if (raw) try { m = JSON.parse(raw); } catch {}
+    manifestCache[runId] = m;
+    return m;
+  }
+
+  for (const row of rows) {
+    const manifest = await loadManifest(row.run_id);
+    if (!manifest) continue;
+    const inManifest = (manifest.gems || []).find((g) => g.url === row.url);
+    if (!inManifest) continue;
+    row.run_ts = row.run_id;
+    row.gem_id_in_run = inManifest.id;
+    row.rank = inManifest.rank;
+    row.verdict = inManifest.verdict;
+    const metaRaw = await safeRead(
+      path.join(DIGEST, row.run_id, 'gems', inManifest.id, 'meta.json')
+    );
+    if (metaRaw) {
+      try {
+        const meta = JSON.parse(metaRaw);
+        row.summary = meta.summary;
+        row.confidence = meta.confidence;
+      } catch {}
+    }
+  }
+  await decorateGemsWithNotepadFlag(rows);
+  return rows;
+}
+
+function setGemStatus(sourceKey, runTs, status, note) {
+  if (!runTs) throw new Error('run_ts required (per-run buckets)');
+
+  // status === null/undefined/empty → remove from this run's bucket only.
   if (!status) {
     dbExec(
       `DELETE FROM gem_status
-       WHERE gem_id = (SELECT id FROM gems WHERE source_key = ${sq(sourceKey)});`
+       WHERE run_id = ${sq(runTs)}
+         AND gem_id = (SELECT id FROM gems WHERE source_key = ${sq(sourceKey)});`
     );
-    return { source_key: sourceKey, status: null };
+    return { source_key: sourceKey, run_ts: runTs, status: null };
   }
-  if (!['shortlist', 'approved'].includes(status)) {
-    throw new Error(`invalid status: ${status} (must be 'shortlist' | 'approved' | null)`);
+  if (!['shortlist', 'approved', 'rejected'].includes(status)) {
+    throw new Error(`invalid status: ${status} (must be 'shortlist' | 'approved' | 'rejected' | null)`);
   }
   // verify the gem exists
   const row = dbQuery(`SELECT id FROM gems WHERE source_key = ${sq(sourceKey)};`)[0];
   if (!row) throw new Error(`gem not found: ${sourceKey}`);
+  // verify the run exists (FK would catch this anyway, but a clear error
+  // beats SQLite's generic "FOREIGN KEY constraint failed").
+  const runRow = dbQuery(`SELECT id FROM runs WHERE id = ${sq(runTs)};`)[0];
+  if (!runRow) throw new Error(`run not found: ${runTs}`);
 
   const now = new Date().toISOString();
   dbExec(`
-    INSERT INTO gem_status (gem_id, status, changed_at, note)
-    VALUES (${row.id}, ${sq(status)}, ${sq(now)}, ${sq(note || null)})
-    ON CONFLICT(gem_id) DO UPDATE SET
+    INSERT INTO gem_status (gem_id, run_id, status, changed_at, note)
+    VALUES (${row.id}, ${sq(runTs)}, ${sq(status)}, ${sq(now)}, ${sq(note || null)})
+    ON CONFLICT(gem_id, run_id) DO UPDATE SET
       status = excluded.status,
       changed_at = excluded.changed_at,
       note = excluded.note;
   `);
-  return { source_key: sourceKey, status, changed_at: now };
+  return { source_key: sourceKey, run_ts: runTs, status, changed_at: now };
+}
+
+// ─── per-gem notepads ──────────────────────────────────────────────
+//
+// One markdown file per gem at digest/notepads/<gems.id>.md. The id is the
+// stable autoincrement primary key from the gems table — a gem keeps the
+// same id across runs and across bucket transitions, so the notepad
+// follows it everywhere it surfaces in the viewer.
+//
+// Storage as plain markdown (not HTML) so the consultant skill can read
+// and reason over notes without parsing — same shape as digest/ideas/.
+// Empty bodies delete the file rather than leaving a zero-byte trail.
+
+function gemIdForSourceKey(sourceKey) {
+  if (!sourceKey) return null;
+  const row = dbQuery(`SELECT id FROM gems WHERE source_key = ${sq(sourceKey)};`)[0];
+  return row?.id ?? null;
+}
+
+function notepadPathForId(gemId) {
+  return path.join(NOTEPADS_DIR, `${gemId}.md`);
+}
+
+function countWords(text) {
+  if (!text) return 0;
+  // Strip common markdown noise so the count reflects content, not syntax.
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#*_`>~\-\[\]\(\)]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+async function getNotepad(sourceKey) {
+  const gemId = gemIdForSourceKey(sourceKey);
+  if (!gemId) {
+    return { source_key: sourceKey, gem_id: null, body: '', updated_at: null, words: 0 };
+  }
+  const filePath = notepadPathForId(gemId);
+  const body = (await safeRead(filePath)) || '';
+  const stat = body ? await fs.stat(filePath).catch(() => null) : null;
+  return {
+    source_key: sourceKey,
+    gem_id: gemId,
+    body,
+    updated_at: stat ? stat.mtime.toISOString() : null,
+    words: countWords(body),
+  };
+}
+
+async function putNotepad(sourceKey, body) {
+  const gemId = gemIdForSourceKey(sourceKey);
+  if (!gemId) throw new Error(`gem not found: ${sourceKey}`);
+  const filePath = notepadPathForId(gemId);
+  // Empty body → delete the file. Keeps the notepads tree representative
+  // of "gems that actually have a note", which the listExistingNotepadIds
+  // scan relies on for the has_notepad indicator dots.
+  const trimmed = (body || '').trim();
+  if (!trimmed) {
+    try { await fs.unlink(filePath); } catch {}
+    return { ok: true, source_key: sourceKey, gem_id: gemId, updated_at: null, words: 0 };
+  }
+  await fs.mkdir(NOTEPADS_DIR, { recursive: true });
+  await fs.writeFile(filePath, body);
+  const stat = await fs.stat(filePath);
+  return {
+    ok: true,
+    source_key: sourceKey,
+    gem_id: gemId,
+    updated_at: stat.mtime.toISOString(),
+    words: countWords(body),
+  };
+}
+
+// Cheap directory scan returning the set of gem ids that have a notepad.
+// Used to decorate gem-list responses with `has_notepad: true` so cards
+// can show a dot. Reads the dir on every relevant request — fine at
+// repo-hunter scale (notepads count tracks the user's curation, not gem
+// volume).
+async function listExistingNotepadIds() {
+  try {
+    const files = await fs.readdir(NOTEPADS_DIR);
+    return new Set(
+      files
+        .filter((f) => f.endsWith('.md'))
+        .map((f) => parseInt(f.slice(0, -3), 10))
+        .filter(Number.isFinite),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+async function decorateGemsWithNotepadFlag(gems) {
+  const sourceKeys = (gems || []).map((g) => g.source_key).filter(Boolean);
+  if (!sourceKeys.length) return;
+  const notepadIds = await listExistingNotepadIds();
+  if (!notepadIds.size) return;
+  const inList = sourceKeys.map(sq).join(',');
+  const idRows = dbQuery(
+    `SELECT id, source_key FROM gems WHERE source_key IN (${inList});`,
+  );
+  const idByKey = Object.fromEntries(idRows.map((r) => [r.source_key, r.id]));
+  for (const gem of gems) {
+    const gemId = gem.source_key && idByKey[gem.source_key];
+    if (gemId && notepadIds.has(gemId)) gem.has_notepad = true;
+  }
+}
+
+// ─── curated topic prompts (slash-command picker) ─────────────────
+//
+// Lives at state/topic-prompts.json so the file is grep-able and
+// version-controllable, and so any skill (the repo-hunter skill, the
+// consultant, future ones) can append to it directly without going
+// through the HTTP API. Schema is stable and intentionally tiny:
+//
+//   { "version": 1, "prompts": [ { id, label, prompt, created_at, source } ] }
+//
+// `label` falls back to the prompt's first line if not provided, so
+// skills writing in bulk only need to set `prompt`.
+
+async function readPromptsFile() {
+  const raw = await safeRead(PROMPTS_PATH);
+  if (!raw) return { version: 1, prompts: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.prompts)) return { version: 1, prompts: [] };
+    return parsed;
+  } catch {
+    // Don't crash the API on a hand-edit gone wrong — fall back to empty
+    // and let the user (or skill) re-seed.
+    console.error(`warning: ${PROMPTS_PATH} is not valid JSON; ignoring`);
+    return { version: 1, prompts: [] };
+  }
+}
+
+async function writePromptsFile(data) {
+  await fs.mkdir(path.dirname(PROMPTS_PATH), { recursive: true });
+  await fs.writeFile(PROMPTS_PATH, JSON.stringify(data, null, 2) + '\n');
+}
+
+function deriveLabel(prompt) {
+  // First non-empty line, capped, with whitespace squashed. Skills don't
+  // need to think about labels — first line is usually the gist anyway.
+  const line = String(prompt || '').split('\n').find((l) => l.trim()) || '';
+  return line.replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+function newPromptId() {
+  return 'p_' + Math.random().toString(36).slice(2, 9);
+}
+
+async function listPrompts() {
+  return await readPromptsFile();
+}
+
+async function createPrompt({ label, prompt, source }) {
+  const text = String(prompt || '').trim();
+  if (!text) throw new Error('prompt required (non-empty string)');
+  const data = await readPromptsFile();
+  const now = new Date().toISOString();
+
+  // Dedupe by exact body match — if the user (or a skill) tries to save
+  // a prompt that's already there, treat it as a "recently used" bump:
+  // refresh updated_at and move the entry to the top of the file. This
+  // makes the picker self-organize: the prompts you actually run keep
+  // floating up, the ones you don't sink. Skip the bump for skill-
+  // authored saves of an existing entry — we don't want a skill to
+  // rearrange the user's recency order behind their back.
+  const existingIdx = data.prompts.findIndex((p) => p.prompt.trim() === text);
+  if (existingIdx !== -1) {
+    const [existing] = data.prompts.splice(existingIdx, 1);
+    if (source !== 'skill') {
+      existing.updated_at = now;
+      data.prompts.unshift(existing);
+    } else {
+      // Skill re-save: leave it in place at its old position.
+      data.prompts.splice(existingIdx, 0, existing);
+    }
+    await writePromptsFile(data);
+    return existing;
+  }
+
+  const entry = {
+    id: newPromptId(),
+    label: (label && String(label).trim()) || deriveLabel(text),
+    prompt: text,
+    created_at: now,
+    updated_at: now,
+    source: source === 'skill' ? 'skill' : 'user',
+  };
+  data.prompts.unshift(entry);
+  await writePromptsFile(data);
+  return entry;
+}
+
+async function deletePrompt(id) {
+  const data = await readPromptsFile();
+  const before = data.prompts.length;
+  data.prompts = data.prompts.filter((p) => p.id !== id);
+  if (data.prompts.length === before) return false;
+  await writePromptsFile(data);
+  return true;
+}
+
+// ─── settings → orchestrator prompts (Claude / Codex hunt templates) ──
+//
+// Two operations: load the live template, and save a new version. Save also
+// captures a snapshot of the *previous* version on first edit, so Reset has
+// something to roll back to. Reset prefers the snapshot, falls back to git
+// HEAD. The git fallback is read with `git show` so we don't need to shell
+// out to a working-copy checkout that could clobber unrelated edits.
+
+function snapshotPathFor(backend) {
+  const file = ORCHESTRATOR_PROMPT_FILES[backend];
+  if (!file) return null;
+  return path.join(PROMPT_SNAPSHOTS_DIR, path.basename(file.abs));
+}
+
+async function fileExists(p) {
+  return !!(await fs.stat(p).catch(() => null));
+}
+
+function gitShowHead(relPath) {
+  // Returns the file contents at HEAD, or null if the file isn't tracked or
+  // git is unavailable. Untracked files (like hunt.codex.md today) just give
+  // us null and the caller falls through.
+  try {
+    return execSync(`git show HEAD:"${relPath}"`, { cwd: ROOT, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+  } catch {
+    return null;
+  }
+}
+
+async function getOrchestratorPrompt(backend) {
+  const file = ORCHESTRATOR_PROMPT_FILES[backend];
+  if (!file) throw new Error(`unknown backend: ${backend}`);
+  const content = await safeRead(file.abs);
+  if (content == null) throw new Error(`prompt file missing: ${file.rel}`);
+  const snapPath = snapshotPathFor(backend);
+  const [hasSnapshot, gitContent] = await Promise.all([
+    fileExists(snapPath),
+    Promise.resolve(gitShowHead(file.rel)),
+  ]);
+  return {
+    backend,
+    path: file.rel,
+    content,
+    has_snapshot: hasSnapshot,
+    has_git: gitContent != null,
+  };
+}
+
+async function saveOrchestratorPrompt(backend, content) {
+  const file = ORCHESTRATOR_PROMPT_FILES[backend];
+  if (!file) throw new Error(`unknown backend: ${backend}`);
+  if (typeof content !== 'string') throw new Error('content must be a string');
+
+  // First save snapshots the *current* on-disk version so Reset has a target.
+  // We deliberately don't refresh the snapshot on subsequent saves — the
+  // semantics are "Reset returns me to where I was before I started editing,"
+  // not "before my last save."
+  const snapPath = snapshotPathFor(backend);
+  if (!(await fileExists(snapPath))) {
+    const existing = await safeRead(file.abs);
+    if (existing != null) {
+      await fs.mkdir(PROMPT_SNAPSHOTS_DIR, { recursive: true });
+      await fs.writeFile(snapPath, existing);
+    }
+  }
+
+  await fs.writeFile(file.abs, content);
+  return await getOrchestratorPrompt(backend);
+}
+
+async function resetOrchestratorPrompt(backend) {
+  const file = ORCHESTRATOR_PROMPT_FILES[backend];
+  if (!file) throw new Error(`unknown backend: ${backend}`);
+
+  const snapPath = snapshotPathFor(backend);
+  let restored = await safeRead(snapPath);
+  let from = 'snapshot';
+  if (restored == null) {
+    restored = gitShowHead(file.rel);
+    from = 'git';
+  }
+  if (restored == null) {
+    const err = new Error('no snapshot or git version available to reset to');
+    err.code = 'NO_RESET_SOURCE';
+    throw err;
+  }
+
+  await fs.writeFile(file.abs, restored);
+  // Clear the snapshot so a future first-save can capture a fresh "before"
+  // version. Without this, the user would be stuck reverting forever to the
+  // same snapshot taken on their very first edit.
+  if (from === 'snapshot') {
+    await fs.unlink(snapPath).catch(() => {});
+  }
+  return { ...(await getOrchestratorPrompt(backend)), reset_from: from };
+}
+
+async function deleteRun(ts) {
+  // Removes a run's folder + all run-scoped DB rows (run_usage, gem_status,
+  // runs). The gems table is intentionally NOT touched — gems are cross-run
+  // memory; deleting a run shouldn't forget gems first found in it (they
+  // may resurface in future runs and benefit from dedup history).
+  if (!ts) throw new Error('run timestamp required');
+
+  // Refuse to delete a run that is currently in progress for any backend —
+  // it'd race with that orchestrator.
+  for (const r of activeRuns.values()) {
+    if (r.runId === ts) {
+      throw new Error('cannot delete a run that is currently in progress');
+    }
+  }
+
+  const dir = path.join(DIGEST, ts);
+  const stat = await fs.stat(dir).catch(() => null);
+  const dbRow = dbQuery(`SELECT id FROM runs WHERE id = ${sq(ts)};`)[0];
+  if (!stat && !dbRow) throw new Error(`run not found: ${ts}`);
+
+  // DB cleanup first (transactional). FK pragma resets per call so we
+  // explicitly cascade the same way setGemStatus does.
+  dbExec(`
+    BEGIN;
+    DELETE FROM run_usage WHERE run_id = ${sq(ts)};
+    DELETE FROM gem_status WHERE run_id = ${sq(ts)};
+    DELETE FROM runs WHERE id = ${sq(ts)};
+    COMMIT;
+  `);
+
+  if (stat) {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+
+  return { deleted: true, ts };
+}
+
+// ─── ideas (curated insights from gems / free-form) ────────────────
+//
+// Body content lives at digest/ideas/<id>.md and the ideas table holds the
+// index. body_path is stored relative to ROOT so the project directory is
+// portable. Like setGemStatus, this code does NOT rely on FK ON DELETE
+// CASCADE — every dbExec call is a fresh sqlite3 connection where the
+// foreign_keys pragma defaults to off, so cascades are done manually.
+
+function ideaBodyAbs(relPath) {
+  return relPath ? path.join(ROOT, relPath) : null;
+}
+
+function ideaBodyRel(id) {
+  return path.posix.join('digest', 'ideas', `${id}.md`);
+}
+
+function fetchIdeaTags(ideaIds) {
+  if (!ideaIds.length) return {};
+  const inList = ideaIds.map((n) => parseInt(n, 10)).filter(Number.isFinite).join(',');
+  if (!inList) return {};
+  const rows = dbQuery(
+    `SELECT idea_id, kind, value FROM idea_tags
+     WHERE idea_id IN (${inList}) ORDER BY kind, value;`
+  );
+  const byId = {};
+  for (const r of rows) {
+    (byId[r.idea_id] ??= []).push({ kind: r.kind, value: r.value });
+  }
+  return byId;
+}
+
+function validateIdeaFields(data, { partial = false } = {}) {
+  const { title, mode, status, source_gem, tags } = data;
+  if (!partial || title !== undefined) {
+    if (typeof title !== 'string' || !title.trim()) {
+      throw new Error('title required (non-empty string)');
+    }
+  }
+  if (mode !== undefined && mode !== null && !VALID_IDEA_MODES.has(mode)) {
+    throw new Error(`invalid mode: must be one of ${[...VALID_IDEA_MODES].join(', ')}`);
+  }
+  if (status !== undefined && status !== null && !VALID_IDEA_STATUSES.has(status)) {
+    throw new Error(`invalid status: must be one of ${[...VALID_IDEA_STATUSES].join(', ')}`);
+  }
+  if (source_gem !== undefined && source_gem !== null) {
+    const id = parseInt(source_gem, 10);
+    if (!Number.isFinite(id)) throw new Error('source_gem must be an integer gem id');
+    const row = dbQuery(`SELECT id FROM gems WHERE id = ${id};`)[0];
+    if (!row) throw new Error(`source_gem not found: ${source_gem}`);
+  }
+  if (tags !== undefined && tags !== null) {
+    if (!Array.isArray(tags)) throw new Error('tags must be an array');
+    for (const t of tags) {
+      if (!t || !VALID_TAG_KINDS.has(t.kind)) {
+        throw new Error(`invalid tag kind: ${t?.kind} (must be 'project' or 'skill')`);
+      }
+      if (typeof t.value !== 'string' || !t.value.trim()) {
+        throw new Error('tag value required (non-empty string)');
+      }
+    }
+  }
+}
+
+function writeIdeaTags(ideaId, tags) {
+  // Replace-all semantics — atomic via BEGIN/COMMIT.
+  const stmts = [`DELETE FROM idea_tags WHERE idea_id = ${ideaId};`];
+  for (const t of tags || []) {
+    stmts.push(
+      `INSERT INTO idea_tags (idea_id, kind, value)
+       VALUES (${ideaId}, ${sq(t.kind)}, ${sq(t.value.trim())});`
+    );
+  }
+  dbExec(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`);
+}
+
+async function listIdeas(filters = {}) {
+  const where = [];
+  if (filters.status && VALID_IDEA_STATUSES.has(filters.status)) {
+    where.push(`i.status = ${sq(filters.status)}`);
+  }
+  if (filters.mode && VALID_IDEA_MODES.has(filters.mode)) {
+    where.push(`i.mode = ${sq(filters.mode)}`);
+  }
+  if (filters.source_gem) {
+    const id = parseInt(filters.source_gem, 10);
+    if (Number.isFinite(id)) where.push(`i.source_gem = ${id}`);
+  }
+  if (filters.project) {
+    where.push(
+      `i.id IN (SELECT idea_id FROM idea_tags WHERE kind='project' AND value = ${sq(filters.project)})`
+    );
+  }
+  if (filters.skill) {
+    where.push(
+      `i.id IN (SELECT idea_id FROM idea_tags WHERE kind='skill' AND value = ${sq(filters.skill)})`
+    );
+  }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const ideas = dbQuery(`
+    SELECT i.id, i.title, i.essence, i.source_gem, i.mode, i.status,
+           i.body_path, i.created_at, i.updated_at,
+           g.title AS source_gem_title, g.url AS source_gem_url
+    FROM ideas i
+    LEFT JOIN gems g ON g.id = i.source_gem
+    ${whereSql}
+    ORDER BY i.updated_at DESC;
+  `);
+  const tagsById = fetchIdeaTags(ideas.map((i) => i.id));
+  for (const idea of ideas) idea.tags = tagsById[idea.id] || [];
+  return ideas;
+}
+
+async function getIdea(id) {
+  const rows = dbQuery(`
+    SELECT i.id, i.title, i.essence, i.source_gem, i.mode, i.status,
+           i.body_path, i.created_at, i.updated_at,
+           g.title AS source_gem_title, g.url AS source_gem_url
+    FROM ideas i
+    LEFT JOIN gems g ON g.id = i.source_gem
+    WHERE i.id = ${id};
+  `);
+  const idea = rows[0];
+  if (!idea) return null;
+  idea.tags = fetchIdeaTags([idea.id])[idea.id] || [];
+  idea.body = idea.body_path ? ((await safeRead(ideaBodyAbs(idea.body_path))) || '') : '';
+  return idea;
+}
+
+async function createIdea(data) {
+  validateIdeaFields(data);
+  const now = new Date().toISOString();
+  const rows = dbQuery(`
+    INSERT INTO ideas (title, essence, source_gem, mode, status, body_path, created_at, updated_at)
+    VALUES (
+      ${sq(data.title.trim())},
+      ${data.essence == null ? 'NULL' : sq(data.essence)},
+      ${data.source_gem == null ? 'NULL' : parseInt(data.source_gem, 10)},
+      ${data.mode == null ? 'NULL' : sq(data.mode)},
+      ${sq(data.status || 'incubating')},
+      NULL,
+      ${sq(now)},
+      ${sq(now)}
+    );
+    SELECT last_insert_rowid() AS id;
+  `);
+  const id = rows[0]?.id;
+  if (!id) throw new Error('failed to insert idea');
+
+  if (data.body !== undefined && data.body !== null) {
+    await fs.mkdir(IDEAS_DIR, { recursive: true });
+    const rel = ideaBodyRel(id);
+    await fs.writeFile(path.join(ROOT, rel), String(data.body));
+    dbExec(`UPDATE ideas SET body_path = ${sq(rel)} WHERE id = ${id};`);
+  }
+
+  if (Array.isArray(data.tags) && data.tags.length) {
+    writeIdeaTags(id, data.tags);
+  }
+
+  return await getIdea(id);
+}
+
+async function updateIdea(id, data) {
+  const existing = dbQuery(`SELECT id, body_path FROM ideas WHERE id = ${id};`)[0];
+  if (!existing) return null;
+
+  validateIdeaFields(data, { partial: true });
+
+  const updates = [];
+  if (data.title !== undefined)      updates.push(`title = ${sq(data.title.trim())}`);
+  if (data.essence !== undefined)    updates.push(`essence = ${data.essence == null ? 'NULL' : sq(data.essence)}`);
+  if (data.source_gem !== undefined) updates.push(`source_gem = ${data.source_gem == null ? 'NULL' : parseInt(data.source_gem, 10)}`);
+  if (data.mode !== undefined)       updates.push(`mode = ${data.mode == null ? 'NULL' : sq(data.mode)}`);
+  if (data.status !== undefined)     updates.push(`status = ${sq(data.status)}`);
+
+  if (data.body !== undefined) {
+    await fs.mkdir(IDEAS_DIR, { recursive: true });
+    const rel = existing.body_path || ideaBodyRel(id);
+    await fs.writeFile(path.join(ROOT, rel), String(data.body));
+    if (!existing.body_path) updates.push(`body_path = ${sq(rel)}`);
+  }
+
+  if (updates.length) {
+    updates.push(`updated_at = ${sq(new Date().toISOString())}`);
+    dbExec(`UPDATE ideas SET ${updates.join(', ')} WHERE id = ${id};`);
+  }
+
+  if (data.tags !== undefined) {
+    writeIdeaTags(id, data.tags || []);
+  }
+
+  return await getIdea(id);
+}
+
+async function deleteIdea(id) {
+  const existing = dbQuery(`SELECT body_path FROM ideas WHERE id = ${id};`)[0];
+  if (!existing) return false;
+  // Manual cascade — see header comment about FK pragma.
+  dbExec(`
+    BEGIN;
+    DELETE FROM idea_tags WHERE idea_id = ${id};
+    DELETE FROM ideas WHERE id = ${id};
+    COMMIT;
+  `);
+  if (existing.body_path) {
+    try { await fs.unlink(path.join(ROOT, existing.body_path)); } catch {}
+  }
+  return true;
 }
 
 // ─── run launcher ──────────────────────────────────────────────────
+//
+// Concurrency model: at most ONE run per backend, never two of the same.
+// activeRuns is a Map<backend, runState>. A backend's slot is occupied
+// from spawn until the child process exits (or errors out). This is what
+// lets a Claude hunt and a Codex hunt run side-by-side — they share GitHub
+// rate budgets but not provider rate budgets, and the rate-limit math
+// (wave-1 sequential, wave-2 walkers parallel-but-bounded) leaves plenty
+// of headroom for two concurrent hunts. See SKILL.md "Anti-patterns" — the
+// rule is "don't run two of the same backend at once," not "no concurrency
+// ever."
+//
+// Every SSE event the server broadcasts now carries a `backend` field so
+// the UI can route log lines to the right per-backend log panel.
 
-let currentRun = null;
+const activeRuns = new Map();
 const sseClients = new Set();
+
+// ─── structured event vocabulary ─────────────────────────────────────
+//
+// Every observable thing the orchestrator does is one of these types. The
+// frontend renders against `type`; nothing pattern-matches log strings
+// anymore. Thirteen types cover the swarm's full surface; we resist adding
+// a fourteenth without good reason — small vocabulary keeps downstream
+// rendering simple. The thirteenth (CANDIDATE) was added in Session 3 so
+// findings can render as their own first-class moments rather than buried
+// in a tool_result line.
+//
+// Shape: { type, ts, payload } broadcast as { backend, event } over SSE.
+// Event-specific fields live on payload (tool, text, agent_id, agent_name,
+// phase, severity, etc) so the wrapper schema stays stable.
+
+const EV = Object.freeze({
+  LAUNCH:       'launch',         // server: run started
+  INIT:         'init',           // orchestrator session/thread came up
+  PHASE:        'phase',          // server: state.json phase transition
+  AGENT_SPAWN:  'agent_spawn',    // subagent dispatched (Task / spawn_agent)
+  AGENT_RETURN: 'agent_return',   // subagent returned (tool_result / wait)
+  TOOL_CALL:    'tool_call',      // bash, read, write, edit, glob, grep, exec
+  TOOL_RESULT:  'tool_result',    // matching result for a non-Task tool_call
+  PROSE:        'prose',          // agent text/reasoning blocks ("> ...")
+  NOTICE:       'notice',         // server: paused/resumed/cancelled/timeout
+  ERROR:        'error',          // stderr, spawn failures
+  RESULT:       'result',         // final usage/cost block
+  EXIT:         'exit',           // child process exited
+  CANDIDATE:    'candidate',      // a scout landed a candidate (Session 3)
+});
+const VALID_EVENT_TYPES = new Set(Object.values(EV));
+
+// ─── scout naming (Session 3 feature 5) ──────────────────────────────
+//
+// Scouts get short, memorable names per run. The pool lives in
+// state/scout-names.json (ordinary Danish-first names); the per-run assignment
+// gets persisted to digest/runs/<TS>/scouts.json so historical mode and
+// gem records can resolve names afterwards. Two reserved labels never
+// come from the pool: "The Orchestrator" (the top-level driver — implicit,
+// the voice the panel hears in PROSE events) and "The Editor" (the
+// finalizer / synthesizer subagent). Detecting "The Editor" is a static
+// heuristic against the spawn description — orchestrator prompts label
+// these subagents with words like "synth", "evaluat", "editor", "final".
+
+const EDITOR_HINT_RE = /\b(synth|evaluat|finaliz|editor|final\s*pass)\b/i;
+const ORCHESTRATOR_LABEL = 'The Orchestrator';
+const EDITOR_LABEL       = 'The Editor';
+let SCOUT_NAME_POOL = null;
+async function loadScoutNamePool() {
+  if (SCOUT_NAME_POOL) return SCOUT_NAME_POOL;
+  try {
+    const raw = await fs.readFile(SCOUT_NAMES_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    const arr = Array.isArray(parsed?.names) ? parsed.names : [];
+    SCOUT_NAME_POOL = [...new Set(arr.filter((n) => typeof n === 'string' && n.length))];
+  } catch {
+    SCOUT_NAME_POOL = [];
+  }
+  return SCOUT_NAME_POOL;
+}
+
+// Pick a name for this spawn. Reuses the run's name table when the
+// agent_id has been seen before (Codex's two-phase spawn fires the same
+// label twice, once pending and once with a real receiver id), and
+// otherwise draws an unused name from the pool. Falls back to a short
+// hex when the pool is exhausted (large pool + a single run = won't
+// happen in practice, but the fallback keeps the rest of the system
+// from depending on the pool's size).
+//
+// Two parallel indexes are maintained:
+//   run.scoutNames    — Map<agent_id, friendly_name> (Claude tool_use_id /
+//                       Codex receiver thread id)
+//   run.scoutByLabel  — Map<agent_label, friendly_name> (the orchestrator's
+//                       human handle: wave1-1, walk-foo-bar, etc.) — this
+//                       is the join key for candidates.ndjson rows.
+function assignScoutName(run, ev) {
+  if (!run || !ev) return null;
+  const p = ev.payload || {};
+  const id = p.agent_id;
+  if (!id) return null;
+  if (!run.scoutNames)   run.scoutNames   = new Map();
+  if (!run.scoutByLabel) run.scoutByLabel = new Map();
+  if (!run.scoutTaken)   run.scoutTaken   = new Set();
+  if (run.scoutNames.has(id)) return run.scoutNames.get(id);
+
+  // Editor heuristic — checks the orchestrator's description and the
+  // subagent_type. Stable label, never randomized; we still record the
+  // mapping so AGENT_RETURN / candidates resolve to "The Editor" too.
+  const desc = `${p.label || ''} ${p.agent_label || ''} ${p.subagent_type || ''}`.trim();
+  if (EDITOR_HINT_RE.test(desc)) {
+    run.scoutNames.set(id, EDITOR_LABEL);
+    if (p.agent_label) run.scoutByLabel.set(p.agent_label, EDITOR_LABEL);
+    return EDITOR_LABEL;
+  }
+
+  // If the orchestrator already used this label this run (Codex's pending
+  // + receiver-id flow ends up calling assignScoutName twice for the same
+  // logical scout), reuse the previously-assigned name.
+  if (p.agent_label && run.scoutByLabel.has(p.agent_label)) {
+    const reused = run.scoutByLabel.get(p.agent_label);
+    run.scoutNames.set(id, reused);
+    return reused;
+  }
+
+  const pool = SCOUT_NAME_POOL || [];
+  let name = null;
+  // Random walk through the pool starting at a random offset so the
+  // first scout is unpredictable and consecutive runs feel different.
+  const start = pool.length ? Math.floor(Math.random() * pool.length) : 0;
+  for (let i = 0; i < pool.length; i += 1) {
+    const candidate = pool[(start + i) % pool.length];
+    if (candidate === EDITOR_LABEL || candidate === ORCHESTRATOR_LABEL) continue;
+    if (run.scoutTaken.has(candidate)) continue;
+    name = candidate;
+    break;
+  }
+  if (!name) {
+    // Pool exhausted — fall back to first 6 chars of agent id.
+    name = String(id).replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'scout';
+  }
+  run.scoutNames.set(id, name);
+  if (p.agent_label) run.scoutByLabel.set(p.agent_label, name);
+  run.scoutTaken.add(name);
+  return name;
+}
+
+function lookupScoutName(run, agentId) {
+  if (!run || !agentId) return null;
+  return run.scoutNames?.get(agentId) ?? null;
+}
+
+// Persist the run's name table to disk so the historical viewer and the
+// candidate-signing path (append-candidate.sh) can resolve names without
+// the in-memory map. Async + best-effort; the source of truth is always
+// the live event stream, this is just a recovery surface.
+//
+// File format (state shared with append-candidate.sh):
+//   { version: 1,
+//     agents: { "<tool_use_id>": { name, label } },
+//     by_label: { "wave1-1": "Hanna" } }
+async function persistScoutNames(run) {
+  if (!run?.runId || !run?.scoutNames) return;
+  const dir = path.join(DIGEST, run.runId);
+  const agents = {};
+  for (const [id, name] of run.scoutNames) {
+    // Find the label for this id, if any (reverse-lookup is rare so the
+    // O(n) cost is fine — runs have at most a few dozen scouts).
+    let label = null;
+    if (run.scoutByLabel) {
+      for (const [k, v] of run.scoutByLabel) {
+        if (v === name) { label = k; break; }
+      }
+    }
+    agents[id] = { name, label };
+  }
+  const byLabel = {};
+  if (run.scoutByLabel) {
+    for (const [k, v] of run.scoutByLabel) byLabel[k] = v;
+  }
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'scouts.json'),
+      JSON.stringify({ version: 1, agents, by_label: byLabel }, null, 2),
+    );
+  } catch {}
+}
+
+function makeEvent(type, payload = {}) {
+  return { type, ts: new Date().toISOString(), payload };
+}
+
+// Backwards-compatible single-line text rendering of any event. Only used
+// for (a) writing legacy mirror lines into older log readers if needed, and
+// (b) the historical-mode fallback when the run.log on disk is in the old
+// flat format. The new live path renders directly from the event object.
+function eventToLine(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  const p = ev.payload || {};
+  switch (ev.type) {
+    case EV.LAUNCH:       return `▶ launching: ${p.runId || ''}`;
+    case EV.INIT:         return `[init] ${p.session ? `session ${p.session}` : ''}${p.model ? ` · ${p.model}` : ''}`.trim();
+    case EV.PHASE:        return `[phase] ${p.phase}${p.status === 'started' ? ' started' : ' done'}`;
+    case EV.AGENT_SPAWN:  return `[agent spawn] ${p.label || p.agent_name || p.agent_id || ''}`;
+    case EV.AGENT_RETURN: return `  ⎿ ${p.label || p.agent_name || p.agent_id || ''}${p.status ? ` ${p.status}` : ''}`;
+    case EV.TOOL_CALL:    return `[${p.tool || 'tool'}] ${p.text || ''}`;
+    case EV.TOOL_RESULT:  return `  ⎿ ${p.text || ''}`;
+    case EV.PROSE:        return `> ${p.text || ''}`;
+    case EV.NOTICE:       return `• ${p.text || ''}`;
+    case EV.ERROR:        return `[stderr] ${p.text || ''}`;
+    case EV.RESULT:       return `[result] ${p.text || ''}`;
+    case EV.EXIT:         return `◼ exit code=${p.code ?? '?'} signal=${p.signal ?? '-'}`;
+    default:              return p.text || '';
+  }
+}
 
 function broadcast(event, data) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -287,13 +1304,30 @@ function broadcast(event, data) {
   }
 }
 
-function pushLog(line) {
-  if (!currentRun) return;
-  currentRun.logs.push(line);
-  if (currentRun.logs.length > LOG_BUFFER_LIMIT) {
-    currentRun.logs.splice(0, currentRun.logs.length - LOG_BUFFER_LIMIT);
+// pushEvent is the single funnel for everything the run panel ever shows.
+// In-memory buffer holds full event objects (not strings) so the SSE replay
+// on reconnect rebuilds typed events, not lossy text.
+function pushEvent(backend, event) {
+  const run = activeRuns.get(backend);
+  if (!run) return;
+  run.events.push(event);
+  if (run.events.length > LOG_BUFFER_LIMIT) {
+    run.events.splice(0, run.events.length - LOG_BUFFER_LIMIT);
   }
-  broadcast('log', { line });
+  broadcast('log', { backend, event });
+}
+
+// Generate a Repo Hunter run id: YYYY-MM-DD-HHMMSS in local time.
+// Seconds granularity matters here for two reasons:
+//   1) the digest folder is digest/runs/<runId>/, and two backends started
+//      in the same minute would otherwise collide on the same path.
+//   2) `runs.id` is the SQLite primary key — collision = INSERT failure.
+function formatRunTimestamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+  );
 }
 
 function chunkText(text, maxLen = 220) {
@@ -313,64 +1347,112 @@ function chunkText(text, maxLen = 220) {
   return out;
 }
 
-function summarizeStreamEvent(evt) {
-  // claude --output-format stream-json emits typed JSON events.
-  // Returns ARRAY of human-readable lines for the run panel.
+function firstLine(text, maxLen = 200) {
+  const raw = String(text || '').split('\n').find((l) => l.trim()) || '';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function codexSpawnPrompt(item) {
+  return [
+    item?.prompt,
+    item?.message,
+    item?.input?.message,
+    item?.input?.prompt,
+  ].filter((v) => typeof v === 'string' && v.trim()).join('\n');
+}
+
+function codexAgentLabel(item) {
+  // Codex spawn events do not carry a separate description field. The durable
+  // scout id lives inside the prompt ("You are scout wave1-1") and in the
+  // output path, so extract it before falling back to a human-readable first line.
+  const prompt = codexSpawnPrompt(item);
+  const scout = prompt.match(/\bYou are scout\s+([a-z0-9][a-z0-9_-]{0,80})\b/i);
+  if (scout) return scout[1];
+  const outputPath = prompt.match(/(?:^|[/\\])scouts[/\\]([a-z0-9][a-z0-9_-]{0,80})\.json\b/i);
+  if (outputPath) return outputPath[1];
+  const explicit = prompt.match(/\bSCOUT_ID\b\s*[:=]\s*`?([a-z0-9][a-z0-9_-]{0,80})`?/i);
+  if (explicit) return explicit[1];
+  if (/\bRepo Hunter synthesizer\b|\bsynthesizer\b/i.test(prompt)) return 'synthesize';
+  return firstLine(prompt, 160) || 'subagent';
+}
+
+function fmtTokenCount(n) {
+  if (n == null || isNaN(n)) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
+function summarizeStreamEvent(evt, ctx) {
+  // claude --output-format stream-json emits typed JSON events. We translate
+  // each one into our 12-type event vocabulary. Returns ARRAY of events.
+  // ctx tracks per-run state across calls (e.g. tool_use_id → name) so we
+  // can route tool_results back to the right tool_call.
   if (!evt || typeof evt !== 'object') return [];
-  const lines = [];
+  const out = [];
   const t = evt.type;
 
   if (t === 'system' && evt.subtype === 'init') {
-    const session = evt.session_id?.slice(0, 8) ?? '?';
-    const model = evt.model ? ` · ${evt.model}` : '';
-    lines.push(`[init] session ${session}${model}`);
-    return lines;
+    out.push(makeEvent(EV.INIT, {
+      session: evt.session_id?.slice(0, 8) ?? null,
+      model: evt.model || null,
+    }));
+    return out;
   }
 
   if (t === 'assistant' && evt.message?.content) {
-    // Emit a line for EVERY relevant block in the message — earlier code
-    // returned only the first, so most of the orchestrator's reasoning
-    // never reached the panel.
     for (const block of evt.message.content) {
       if (block.type === 'tool_use') {
         const name = block.name;
+        // Track tool_use_id → kind so the matching tool_result lands on the
+        // right type. Without this, subagent returns ("⎿ wave1-1 done…")
+        // would render as a generic tool_result line and the scout-counter
+        // / agent-return logic would have nothing to hook on to.
+        if (ctx) ctx.toolByUseId.set(block.id, { name, input: block.input || {} });
         if (name === 'Task') {
-          const desc = block.input?.description ?? '?';
-          const sub = block.input?.subagent_type ?? '?';
-          const model = block.input?.model;
-          lines.push(`[task spawn] ${desc} · ${sub}${model ? ` · ${model}` : ''}`);
+          // agent_label = orchestrator's human handle for the scout
+          // ("wave1-1", "walk-foo-bar"), persisted via append-candidate.sh
+          // and used as the join key when resolving names in candidates.
+          // agent_name = the friendly handle (Hanna / The Editor), assigned
+          // by emitEvent below; left blank here so assignScoutName owns it.
+          const description = block.input?.description ?? null;
+          out.push(makeEvent(EV.AGENT_SPAWN, {
+            agent_id: block.id,
+            agent_label: description,
+            agent_name: null,
+            subagent_type: block.input?.subagent_type ?? null,
+            model: block.input?.model ?? null,
+            label: [description, block.input?.subagent_type].filter(Boolean).join(' · '),
+          }));
         } else if (name === 'Bash') {
-          const cmd = (block.input?.command ?? '').replace(/\s+/g, ' ').slice(0, 140);
-          lines.push(`[bash] ${cmd}`);
+          const cmd = (block.input?.command ?? '').replace(/\s+/g, ' ').slice(0, 200);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: 'bash', text: cmd }));
         } else if (name === 'Write') {
-          lines.push(`[write] ${path.relative(ROOT, block.input?.file_path ?? '?')}`);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: 'write', text: path.relative(ROOT, block.input?.file_path ?? '?') }));
         } else if (name === 'Edit' || name === 'MultiEdit') {
-          lines.push(`[edit] ${path.relative(ROOT, block.input?.file_path ?? '?')}`);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: 'edit', text: path.relative(ROOT, block.input?.file_path ?? '?') }));
         } else if (name === 'Read') {
-          lines.push(`[read] ${path.relative(ROOT, block.input?.file_path ?? '?')}`);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: 'read', text: path.relative(ROOT, block.input?.file_path ?? '?') }));
         } else if (name === 'Glob' || name === 'Grep') {
           const q = block.input?.pattern ?? block.input?.query ?? '';
-          lines.push(`[${name.toLowerCase()}] ${q.slice(0, 100)}`);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: name.toLowerCase(), text: q.slice(0, 140) }));
         } else {
-          lines.push(`[tool] ${name}`);
+          out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: block.id, tool: name.toLowerCase(), text: '' }));
         }
       } else if (block.type === 'text' && block.text) {
         const txt = block.text.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
         if (txt) {
           for (const c of chunkText(txt, 220)) {
-            lines.push(`> ${c}`);
+            out.push(makeEvent(EV.PROSE, { text: c }));
           }
         }
       }
-      // skip thinking blocks — they're internal monologue, not status
+      // skip thinking blocks — internal monologue, not status
     }
-    return lines;
+    return out;
   }
 
   if (t === 'user' && evt.message?.content) {
-    // tool_result events. Surface task completion summaries (those carry
-    // the subagent's final return value, which is the most informative
-    // single line you can show per Task).
     for (const block of evt.message.content) {
       if (block.type !== 'tool_result') continue;
       const raw =
@@ -379,22 +1461,188 @@ function summarizeStreamEvent(evt) {
           : Array.isArray(block.content)
             ? block.content.find((c) => c.type === 'text')?.text || ''
             : '';
-      if (!raw) continue;
-      const firstLine = raw.split('\n').find((l) => l.trim()) || '';
-      // Indent so the result visually attaches to its tool_use above.
-      lines.push(`  ⎿ ${firstLine.slice(0, 200)}`);
+      const text = raw ? (raw.split('\n').find((l) => l.trim()) || '').slice(0, 240) : '';
+      const useId = block.tool_use_id;
+      const matched = ctx?.toolByUseId.get(useId);
+      if (matched?.name === 'Task') {
+        // A subagent returned. This is the single most signal-bearing event
+        // in the stream — the scout/walker just landed candidates. Counts
+        // toward the "scouts-in-flight" decrement and feeds the run-level
+        // candidate counter once final eval runs. agent_label preserves the
+        // orchestrator's scout id (wave1-1, walk-foo-bar) so the candidate
+        // watcher can join names; agent_name is filled in by emitEvent.
+        const description = matched.input?.description ?? null;
+        out.push(makeEvent(EV.AGENT_RETURN, {
+          agent_id: useId,
+          agent_label: description,
+          agent_name: null,
+          status: 'done',
+          label: description || (text || 'subagent'),
+          text,
+        }));
+      } else {
+        out.push(makeEvent(EV.TOOL_RESULT, {
+          tool_use_id: useId,
+          tool: matched?.name?.toLowerCase() || null,
+          text,
+        }));
+      }
+      if (ctx && useId) ctx.toolByUseId.delete(useId);
     }
-    return lines;
+    return out;
   }
 
   if (t === 'result') {
-    const cost = evt.total_cost_usd ? ` $${evt.total_cost_usd.toFixed(2)}` : '';
-    const turns = evt.num_turns ? ` ${evt.num_turns} turns` : '';
-    lines.push(`[result]${cost}${turns}`);
-    return lines;
+    const cost = evt.total_cost_usd ? `$${evt.total_cost_usd.toFixed(2)}` : '';
+    const turns = evt.num_turns ? `${evt.num_turns} turns` : '';
+    out.push(makeEvent(EV.RESULT, {
+      cost_usd: evt.total_cost_usd ?? null,
+      num_turns: evt.num_turns ?? null,
+      duration_ms: evt.duration_ms ?? null,
+      text: [cost, turns].filter(Boolean).join(' '),
+    }));
+    return out;
   }
 
-  return lines;
+  return out;
+}
+
+function summarizeCodexEvent(evt, ctx) {
+  // codex exec --json emits item lifecycle events. Translate to our 12-type
+  // vocabulary. Subagent internals are represented in the parent stream as
+  // spawn/wait calls plus final messages — those map cleanly to our
+  // AGENT_SPAWN / AGENT_RETURN events so the scouts-in-flight counter and
+  // agent-return surface work uniformly across both backends.
+  if (!evt || typeof evt !== 'object') return [];
+  const out = [];
+
+  if (evt.type === 'thread.started') {
+    out.push(makeEvent(EV.INIT, {
+      session: evt.thread_id?.slice(0, 8) ?? null,
+      model: null,
+    }));
+    return out;
+  }
+
+  // turn.started fires on every model exchange (often dozens per run) and
+  // signals nothing actionable to a human watcher. Drop at the source —
+  // calmness is cheaper than filtering downstream.
+  if (evt.type === 'turn.started') return out;
+
+  if (evt.type === 'item.started' || evt.type === 'item.completed') {
+    const item = evt.item || {};
+    const completed = evt.type === 'item.completed';
+
+    if (item.type === 'command_execution') {
+      if (!completed) {
+        const cmd = (item.command || '').replace(/\s+/g, ' ').slice(0, 200);
+        out.push(makeEvent(EV.TOOL_CALL, { tool_use_id: item.id, tool: 'bash', text: cmd }));
+      } else {
+        const text = firstLine(item.aggregated_output, 200);
+        const exit = item.exit_code == null ? '?' : item.exit_code;
+        out.push(makeEvent(EV.TOOL_RESULT, {
+          tool_use_id: item.id,
+          tool: 'bash',
+          exit_code: item.exit_code ?? null,
+          text: `exit ${exit}${text ? ` · ${text}` : ''}`,
+        }));
+      }
+      return out;
+    }
+
+    if (item.type === 'collab_tool_call') {
+      const tool = item.tool || 'agent';
+      if (!completed && tool === 'spawn_agent') {
+        // Spawn pending — assigned a real ID once the receiver thread comes up.
+        // Extract the orchestrator's scout id from the prompt so candidates
+        // can join back to the friendly name via scouts.json.
+        const label = codexAgentLabel(item);
+        if (ctx) {
+          if (!ctx.pendingSpawns) ctx.pendingSpawns = new Map();
+          ctx.pendingSpawns.set(item.id, label);
+        }
+        out.push(makeEvent(EV.AGENT_SPAWN, {
+          agent_id: item.id,
+          agent_label: label,
+          agent_name: null,
+          label,
+        }));
+      } else if (completed && tool === 'spawn_agent') {
+        const ids = item.receiver_thread_ids || [];
+        const label = ctx?.pendingSpawns?.get(item.id) || codexAgentLabel(item);
+        if (ids.length) {
+          // Re-emit a spawn with the real thread id so the counter has a stable
+          // handle. Codex sometimes only attaches receiver ids on completion.
+          for (const id of ids) {
+            if (ctx) {
+              if (!ctx.codexAgentLabels) ctx.codexAgentLabels = new Map();
+              ctx.codexAgentLabels.set(id, label);
+            }
+            out.push(makeEvent(EV.AGENT_SPAWN, {
+              agent_id: id,
+              agent_label: label,
+              agent_name: null,
+              label: `${id.slice(0, 8)} · ${label}`,
+              ready: true,
+            }));
+          }
+        } else {
+          out.push(makeEvent(EV.NOTICE, {
+            severity: 'warn',
+            text: 'agent spawn failed',
+          }));
+        }
+        if (ctx?.pendingSpawns) ctx.pendingSpawns.delete(item.id);
+      } else if (!completed && tool === 'wait') {
+        // The orchestrator is blocking on N agents — purely transitional;
+        // the subsequent wait-completed brings the actual returns.
+      } else if (completed && tool === 'wait') {
+        const states = item.agents_states || {};
+        for (const [id, state] of Object.entries(states)) {
+          const msg = firstLine(state?.message, 200);
+          const label = ctx?.codexAgentLabels?.get(id) || null;
+          out.push(makeEvent(EV.AGENT_RETURN, {
+            agent_id: id,
+            agent_label: label,
+            agent_name: null,
+            status: state?.status || 'done',
+            label: `${label || id.slice(0, 8)} ${state?.status || 'done'}`,
+            text: msg,
+          }));
+        }
+      } else {
+        out.push(makeEvent(EV.TOOL_CALL, { tool: `codex.${tool}`, text: '' }));
+      }
+      return out;
+    }
+
+    if (item.type === 'agent_message' && item.text) {
+      const txt = item.text.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+      for (const c of chunkText(txt, 220)) {
+        out.push(makeEvent(EV.PROSE, { text: c }));
+      }
+      return out;
+    }
+  }
+
+  if (evt.type === 'turn.completed') {
+    const u = evt.usage || {};
+    const total =
+      (u.input_tokens || 0) +
+      (u.output_tokens || 0) +
+      (u.cached_input_tokens || 0) +
+      (u.reasoning_output_tokens || 0);
+    out.push(makeEvent(EV.RESULT, {
+      tokens: total,
+      input_tokens: u.input_tokens ?? null,
+      output_tokens: u.output_tokens ?? null,
+      cache_read_tokens: u.cached_input_tokens ?? null,
+      reasoning_output_tokens: u.reasoning_output_tokens ?? null,
+      text: `${fmtTokenCount(total)} tokens`,
+    }));
+  }
+
+  return out;
 }
 
 function captureUsageFromResult(evt) {
@@ -408,30 +1656,43 @@ function captureUsageFromResult(evt) {
     output_tokens: u.output_tokens ?? null,
     cache_read_tokens: u.cache_read_input_tokens ?? null,
     cache_creation_tokens: u.cache_creation_input_tokens ?? null,
+    reasoning_output_tokens: null,
   };
 }
 
-async function detectRunId() {
-  // The orchestrator picks its own timestamp (`date +%Y-%m-%d-%H%M`) and
-  // mkdirs digest/runs/<TS>/ early. Newest folder = current run. Concurrency
-  // guard ensures only one run is in flight at a time, so this is unambiguous.
-  try {
-    const dirs = await fs.readdir(DIGEST);
-    if (!dirs.length) return null;
-    return dirs.sort().reverse()[0];
-  } catch {
-    return null;
-  }
+function captureUsageFromCodexEvent(evt) {
+  if (!evt || evt.type !== 'turn.completed') return null;
+  const u = evt.usage || {};
+  return {
+    total_cost_usd: null,
+    num_turns: 1,
+    duration_ms: null,
+    input_tokens: u.input_tokens ?? null,
+    output_tokens: u.output_tokens ?? null,
+    cache_read_tokens: u.cached_input_tokens ?? null,
+    cache_creation_tokens: null,
+    reasoning_output_tokens: u.reasoning_output_tokens ?? null,
+  };
 }
 
-async function persistRunUsage(usage) {
-  const runId = await detectRunId();
+// The launcher generates the run timestamp before spawning the orchestrator
+// and stows it on the runState. Earlier code looked at "newest folder" in
+// digest/runs/, which is fine for one hunt at a time but breaks the moment
+// two backends run in parallel — both have a recent folder and the heuristic
+// can't tell which is whose.
+function getRunIdForBackend(backend) {
+  return activeRuns.get(backend)?.runId || null;
+}
+
+async function persistRunUsage(backend, usage) {
+  const runId = getRunIdForBackend(backend);
   if (!runId) return;
   try {
     dbExec(`
       INSERT OR REPLACE INTO run_usage
         (run_id, total_cost_usd, num_turns, duration_ms,
          input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+         reasoning_output_tokens,
          recorded_at)
       VALUES (
         ${sq(runId)},
@@ -442,6 +1703,7 @@ async function persistRunUsage(usage) {
         ${usage.output_tokens ?? 'NULL'},
         ${usage.cache_read_tokens ?? 'NULL'},
         ${usage.cache_creation_tokens ?? 'NULL'},
+        ${usage.reasoning_output_tokens ?? 'NULL'},
         ${sq(new Date().toISOString())}
       );
     `);
@@ -450,51 +1712,126 @@ async function persistRunUsage(usage) {
   }
 }
 
-async function persistRunLogs(logs, config) {
-  // Write the captured stream-event log to disk so failed/successful runs
-  // both leave a forensic trail. Lives next to the manifest at
-  // digest/runs/<TS>/run.log — easy to grep across hunts later.
-  const runId = await detectRunId();
+async function persistRunBackend(backend) {
+  const runId = getRunIdForBackend(backend);
+  if (!runId) return;
+  try {
+    dbExec(`UPDATE runs SET backend = ${sq(backend)} WHERE id = ${sq(runId)};`);
+  } catch (e) {
+    console.error('persistRunBackend failed:', e.message);
+  }
+}
+
+async function persistRunTopic(backend, topic) {
+  const runId = getRunIdForBackend(backend);
+  if (!runId || !topic) return;
+  try {
+    dbExec(`UPDATE runs SET topic = ${sq(topic)} WHERE id = ${sq(runId)};`);
+  } catch (e) {
+    console.error('persistRunTopic failed:', e.message);
+  }
+}
+
+async function persistRunLogs(backend, events, config) {
+  // Write the captured event log to disk so failed/successful runs both
+  // leave a forensic trail. Format: header (`#` comment lines) + one JSON
+  // event per line. The header keeps the existing `# config: topic=…` row
+  // so parseTopicFromRunLog and any external grep-based tools keep working.
+  // Older flat-text run.logs stay as-is — historical-mode reader handles
+  // both shapes.
+  const runId = getRunIdForBackend(backend);
   if (!runId) return;
   const dir = path.join(DIGEST, runId);
   try {
     await fs.mkdir(dir, { recursive: true });
     const header =
       `# Repo Hunter run log — ${runId}\n` +
-      `# config: topic=${config?.topic ?? '?'} depth=${config?.depth ?? '?'} preset=${config?.preset ?? '?'}\n` +
+      `# config: backend=${config?.backend ?? 'claude'} topic=${config?.topic ?? '?'} depth=${config?.depth ?? '?'} preset=${config?.preset ?? '?'}\n` +
       `# captured: ${new Date().toISOString()}\n` +
+      `# format: structured-events-v1\n` +
       `# ------------------------------------------------------------\n`;
-    await fs.writeFile(path.join(dir, 'run.log'), header + (logs || []).join('\n') + '\n');
+    const body = (events || [])
+      .map((e) => (typeof e === 'string' ? JSON.stringify({ type: 'legacy', ts: null, payload: { text: e } }) : JSON.stringify(e)))
+      .join('\n');
+    await fs.writeFile(path.join(dir, 'run.log'), header + body + '\n');
   } catch (e) {
     console.error('persistRunLogs failed:', e.message);
   }
 }
 
-const IN_PROGRESS_FILE = path.join(ROOT, 'state', 'in-progress.json');
-
-async function writeInProgressMarker(payload) {
-  // Cross-process signal: the wrapper reads this before quit to decide
-  // whether to show the "hunt running" dialog. Also lets the dropdown
-  // surface the in-progress run after a page reload.
+async function appendRunUsageEvent(backend, usage, source = 'model') {
+  const run = activeRuns.get(backend);
+  if (!run?.runId || !usage) return;
+  const dir = path.join(DIGEST, run.runId);
+  const totalTokens =
+    (usage.input_tokens || 0) +
+    (usage.output_tokens || 0) +
+    (usage.cache_read_tokens || 0) +
+    (usage.cache_creation_tokens || 0) +
+    (usage.reasoning_output_tokens || 0);
+  const row = {
+    ts: new Date().toISOString(),
+    run_id: run.runId,
+    backend,
+    source,
+    phase: run.phase || null,
+    model: run.modelLabel || null,
+    total_tokens: totalTokens,
+    total_cost_usd: usage.total_cost_usd ?? null,
+    num_turns: usage.num_turns ?? null,
+    duration_ms: usage.duration_ms ?? null,
+    input_tokens: usage.input_tokens ?? null,
+    output_tokens: usage.output_tokens ?? null,
+    cache_read_tokens: usage.cache_read_tokens ?? null,
+    cache_creation_tokens: usage.cache_creation_tokens ?? null,
+    reasoning_output_tokens: usage.reasoning_output_tokens ?? null,
+  };
   try {
-    await fs.mkdir(path.dirname(IN_PROGRESS_FILE), { recursive: true });
-    await fs.writeFile(IN_PROGRESS_FILE, JSON.stringify(payload, null, 2));
+    await fs.mkdir(dir, { recursive: true });
+    await fs.appendFile(path.join(dir, 'usage.ndjson'), `${JSON.stringify(row)}\n`);
+  } catch (e) {
+    console.error('appendRunUsageEvent failed:', e.message);
+  }
+}
+
+// Per-backend marker files (one per backend, lives in state/). The wrapper
+// scans them on Cmd+Q to decide whether to show the "hunt(s) running"
+// dialog and to enumerate which hunts are in flight. Pre-concurrent
+// versions wrote a single state/in-progress.json — that file is treated
+// as legacy here and cleaned up at startup.
+const STATE_DIR_PATH = path.join(ROOT, 'state');
+const LEGACY_IN_PROGRESS_FILE = path.join(STATE_DIR_PATH, 'in-progress.json');
+const inProgressMarkerPath = (backend) =>
+  path.join(STATE_DIR_PATH, `in-progress.${backend}.json`);
+
+async function writeInProgressMarker(backend, payload) {
+  try {
+    await fs.mkdir(STATE_DIR_PATH, { recursive: true });
+    await fs.writeFile(inProgressMarkerPath(backend), JSON.stringify(payload, null, 2));
   } catch {}
 }
-async function clearInProgressMarker() {
-  try { await fs.unlink(IN_PROGRESS_FILE); } catch {}
+async function clearInProgressMarker(backend) {
+  try { await fs.unlink(inProgressMarkerPath(backend)); } catch {}
 }
-async function readInProgressMarker() {
+async function readInProgressMarker(backend) {
   try {
-    const raw = await fs.readFile(IN_PROGRESS_FILE, 'utf-8');
+    const raw = await fs.readFile(inProgressMarkerPath(backend), 'utf-8');
     return JSON.parse(raw);
   } catch { return null; }
+}
+async function clearAllInProgressMarkers() {
+  for (const backend of VALID_BACKENDS) {
+    await clearInProgressMarker(backend);
+  }
+  // Also remove any leftover legacy single-file marker.
+  try { await fs.unlink(LEGACY_IN_PROGRESS_FILE); } catch {}
 }
 
 function getRunUsage(runId) {
   const rows = dbQuery(
     `SELECT total_cost_usd, num_turns, duration_ms,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            reasoning_output_tokens,
             recorded_at
      FROM run_usage
      WHERE run_id = ${sq(runId)};`
@@ -507,14 +1844,33 @@ function getUsageSummary(days = 7) {
   const rows = dbQuery(
     `SELECT
        COUNT(*) AS run_count,
-       COALESCE(SUM(total_cost_usd), 0) AS total_cost,
-       COALESCE(SUM(num_turns), 0) AS total_turns,
-       COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms
-     FROM run_usage
-     WHERE recorded_at > ${sq(cutoff)};`
+       COALESCE(SUM(u.total_cost_usd), 0) AS total_cost,
+       COALESCE(SUM(u.num_turns), 0) AS total_turns,
+       COALESCE(SUM(
+         COALESCE(u.input_tokens, 0) +
+         COALESCE(u.output_tokens, 0) +
+         COALESCE(u.cache_read_tokens, 0) +
+         COALESCE(u.cache_creation_tokens, 0) +
+         COALESCE(u.reasoning_output_tokens, 0)
+       ), 0) AS total_tokens,
+       COALESCE(SUM(u.duration_ms), 0) AS total_duration_ms,
+       COALESCE(SUM(COALESCE(r.gems_kept, 0) + COALESCE(r.gems_borderline, 0)), 0) AS total_surfaced_gems,
+       COALESCE(SUM(CASE
+         WHEN COALESCE(r.gems_kept, 0) + COALESCE(r.gems_borderline, 0) = 0 THEN 1
+         ELSE 0
+       END), 0) AS zero_result_runs
+     FROM run_usage u
+     LEFT JOIN runs r ON r.id = u.run_id
+     WHERE u.recorded_at > ${sq(cutoff)};`
   );
-  return { window_days: days, ...(rows[0] || {}) };
+  const row = rows[0] || {};
+  const totalTokens = Number(row.total_tokens || 0);
+  const totalSurfaced = Number(row.total_surfaced_gems || 0);
+  return {
+    window_days: days,
+    ...row,
+    avg_tokens_per_surfaced_gem: totalSurfaced ? Math.round(totalTokens / totalSurfaced) : null,
+  };
 }
 
 function parseStreamLine(raw) {
@@ -527,58 +1883,244 @@ const HUNTER_MODELS = { light: 'haiku', balanced: 'haiku', heavy: 'sonnet' };
 const SYNTH_MODELS  = { light: 'haiku', balanced: 'opus',  heavy: 'opus' };
 const ORCH_MODELS   = { light: 'sonnet', balanced: 'sonnet', heavy: 'opus' };
 
-async function startRun({ topic, depth, preset }) {
-  if (currentRun) throw new Error('a run is already in progress');
+const CODEX_MODELS = {
+  light: {
+    orchestrator: { model: 'gpt-5.5', reasoning: 'high' },
+    hunter: { model: 'gpt-5.4', reasoning: 'medium' },
+    synthesizer: { model: 'gpt-5.5', reasoning: 'high' },
+  },
+  balanced: {
+    orchestrator: { model: 'gpt-5.5', reasoning: 'high' },
+    hunter: { model: 'gpt-5.4', reasoning: 'medium' },
+    synthesizer: { model: 'gpt-5.5', reasoning: 'xhigh' },
+  },
+  heavy: {
+    orchestrator: { model: 'gpt-5.5', reasoning: 'xhigh' },
+    hunter: { model: 'gpt-5.4', reasoning: 'high' },
+    synthesizer: { model: 'gpt-5.5', reasoning: 'xhigh' },
+  },
+};
+
+function resolveCodexCommand() {
+  if (process.env.CODEX_CLI) return process.env.CODEX_CLI;
+  try {
+    const found = execSync('command -v codex', { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (found) return found;
+  } catch {}
+  return path.join(process.env.HOME || '', '.local', 'bin', 'codex');
+}
+
+function applyPromptReplacements(template, replacements) {
+  let prompt = template;
+  for (const [key, value] of Object.entries(replacements)) {
+    prompt = prompt.replaceAll(`{{${key}}}`, String(value));
+  }
+  return prompt;
+}
+
+function buildClaudeLaunch(prompt, preset) {
+  const orchestratorModel = ORCH_MODELS[preset];
+  return {
+    command: 'claude',
+    args: [
+      '--print',
+      '--verbose',                          // required by --output-format=stream-json
+      '--output-format', 'stream-json',
+      '--include-partial-messages',
+      '--permission-mode', 'bypassPermissions',
+      '--max-budget-usd', MAX_BUDGET_USD,
+      '--model', orchestratorModel,
+      '--no-session-persistence',
+      prompt,
+    ],
+    modelLabel: orchestratorModel,
+    summarizeEvent: summarizeStreamEvent,
+    captureUsage: captureUsageFromResult,
+    timeoutMs: null,
+  };
+}
+
+function buildCodexLaunch(prompt, preset) {
+  const models = CODEX_MODELS[preset] || CODEX_MODELS.balanced;
+  return {
+    command: resolveCodexCommand(),
+    args: [
+      'exec',
+      '--json',
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--ignore-user-config',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--model', models.orchestrator.model,
+      '-c', `model_reasoning_effort="${models.orchestrator.reasoning}"`,
+      '-C', ROOT,
+      prompt,
+    ],
+    modelLabel: `${models.orchestrator.model}/${models.orchestrator.reasoning}`,
+    summarizeEvent: summarizeCodexEvent,
+    captureUsage: captureUsageFromCodexEvent,
+    timeoutMs: CODEX_RUN_TIMEOUT_MS,
+  };
+}
+
+// Recoverable-noise classifier (Session 2 feature 5). Some stderr lines
+// signal "we tried something and the framework recovered" — they're
+// recoverable, the run keeps going, and they don't affect any user
+// outcome. The panel demotes them into a quiet inline summary so the
+// real-error channel stays loud. The bar for "transient" is high:
+// the orchestrator must have continued past the warning. Anything that
+// might mean the run is degraded stays as ERROR.
+const TRANSIENT_STDERR_PATTERNS = [
+  // Codex: a local skill file had broken/unsupported frontmatter.
+  /codex_core::session: failed to load skill/i,
+  // Cache TTL renewal failures bubble up from a few different tools.
+  /cache.{0,8}TTL/i,
+  /failed to renew cache/i,
+  // Skill-loading skips (Claude side; framework continues with the
+  // remaining skills).
+  /skipping skill .* (invalid|unsupported)/i,
+];
+function isTransientStderr(text) {
+  return TRANSIENT_STDERR_PATTERNS.some((re) => re.test(text));
+}
+
+function summarizeStderrLine(line, backend, run) {
+  const text = line.trim();
+  if (!text) return [];
+  if (backend === 'codex') {
+    if (text === 'Reading additional input from stdin...') return [];
+  }
+  if (isTransientStderr(text)) {
+    return [makeEvent(EV.NOTICE, {
+      severity: 'transient',
+      source: 'stderr',
+      text: text.slice(0, 240),
+    })];
+  }
+  return [makeEvent(EV.ERROR, { source: 'stderr', text: text.slice(0, 300) })];
+}
+
+async function startRun({ topic, depth, preset, backend }) {
+  const safeBackend = VALID_BACKENDS.has(backend) ? backend : 'claude';
+  // Per-backend concurrency: only the same backend gets a 409. A Claude
+  // hunt and a Codex hunt are allowed to run side-by-side.
+  if (activeRuns.has(safeBackend)) {
+    throw new Error(`a ${safeBackend} run is already in progress`);
+  }
 
   const safeTopic   = (topic   || '').trim() || 'skills-hunt';
   const safeDepth   = ['quick', 'standard', 'deep'].includes(depth)   ? depth   : 'standard';
   const safePreset  = ['light', 'balanced', 'heavy'].includes(preset) ? preset  : 'balanced';
+  const codexModels = CODEX_MODELS[safePreset] || CODEX_MODELS.balanced;
 
-  const template = await fs.readFile(HUNT_MD, 'utf-8');
-  const prompt = template
-    .replaceAll('{{TOPIC}}',  safeTopic)
-    .replaceAll('{{DEPTH}}',  safeDepth)
-    .replaceAll('{{PRESET}}', safePreset);
+  // Generate the run timestamp here (seconds granularity so two backends
+  // started in the same minute can't collide on digest/runs/<TS>/) and
+  // hand it to the orchestrator via the REPO_HUNTER_RUN_TS env var (set
+  // on the spawn() call below). The orchestrator reads it in step 9 with
+  // `TS="${REPO_HUNTER_RUN_TS:-$(date +%Y-%m-%d-%H%M%S)}"`. We deliberately
+  // do NOT inject it as a {{RUN_TS}} prompt placeholder anymore — that
+  // path lived inside a self-referential conditional ("use X if X is not
+  // the literal X") which broke after replaceAll substituted both sides
+  // and silently caused the orchestrator to mint its own drifted timestamp.
+  const runId = formatRunTimestamp(new Date());
 
-  const orchestratorModel = ORCH_MODELS[safePreset];
+  const template = await fs.readFile(safeBackend === 'codex' ? HUNT_CODEX_MD : HUNT_MD, 'utf-8');
+  const prompt = applyPromptReplacements(template, {
+    TOPIC: safeTopic,
+    DEPTH: safeDepth,
+    PRESET: safePreset,
+    CODEX_ORCHESTRATOR_MODEL: codexModels.orchestrator.model,
+    CODEX_ORCHESTRATOR_REASONING: codexModels.orchestrator.reasoning,
+    CODEX_HUNTER_MODEL: codexModels.hunter.model,
+    CODEX_HUNTER_REASONING: codexModels.hunter.reasoning,
+    CODEX_SYNTHESIZER_MODEL: codexModels.synthesizer.model,
+    CODEX_SYNTHESIZER_REASONING: codexModels.synthesizer.reasoning,
+    CODEX_TIMEOUT_MINUTES: Math.round(CODEX_RUN_TIMEOUT_MS / 60_000),
+  });
 
-  const args = [
-    '--print',
-    '--verbose',                          // required by --output-format=stream-json
-    '--output-format', 'stream-json',
-    '--include-partial-messages',
-    '--permission-mode', 'bypassPermissions',
-    '--max-budget-usd', MAX_BUDGET_USD,
-    '--model', orchestratorModel,
-    '--no-session-persistence',
-    prompt,
-  ];
+  const launch = safeBackend === 'codex'
+    ? buildCodexLaunch(prompt, safePreset)
+    : buildClaudeLaunch(prompt, safePreset);
 
   const startedAt = new Date().toISOString();
-  const child = spawn('claude', args, {
+  const child = spawn(launch.command, launch.args, {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env },
+    // REPO_HUNTER_RUN_TS is the source of truth for the orchestrator's
+    // run timestamp. Step 9 of hunt.md / hunt.codex.md reads it via
+    // `TS="${REPO_HUNTER_RUN_TS:-$(date +%Y-%m-%d-%H%M%S)}"` — the
+    // launcher always sets it, the `date` fallback only fires for
+    // manual CLI launches outside the viewer.
+    env: { ...process.env, REPO_HUNTER_RUN_TS: runId },
   });
 
-  currentRun = {
-    config: { topic: safeTopic, depth: safeDepth, preset: safePreset },
+  const runState = {
+    runId,
+    config: { topic: safeTopic, depth: safeDepth, preset: safePreset, backend: safeBackend },
     startedAt,
     pid: child.pid,
-    logs: [],
+    events: [],                // structured events buffer (rolling, capped)
     child,
+    status: 'running',         // running | paused | cancelling | exited
+    // Per-stream parser context. Claude needs to map tool_use_id → tool name
+    // so the matching tool_result lands as the right event type. Codex needs
+    // to map spawn call ids and receiver thread ids back to scout labels.
+    parserCtx: {
+      toolByUseId: new Map(),
+      pendingSpawns: new Map(),
+      codexAgentLabels: new Map(),
+    },
+    modelLabel: launch.modelLabel,
+    phase: null,               // last known phase from state.json
+    phaseHistory: [],           // [{phase, status, ts}] in arrival order
+    lastEventAt: Date.now(),    // for heartbeat
+    scoutsInFlight: 0,
+    candidatesCount: 0,
   };
+  activeRuns.set(safeBackend, runState);
 
-  // Cross-process marker — wrapper reads this on quit to show a confirmation
-  // dialog. Also makes the in-progress state survive a page reload.
-  writeInProgressMarker({
+  if (launch.timeoutMs) {
+    runState.timeout = setTimeout(() => {
+      const cur = activeRuns.get(safeBackend);
+      if (!cur) return;
+      cur.timedOut = true;
+      emitEvent(safeBackend, makeEvent(EV.NOTICE, {
+        severity: 'error',
+        text: `${safeBackend} run exceeded ${Math.round(launch.timeoutMs / 60_000)} min; stopping`,
+      }));
+      try { cur.child.kill('SIGTERM'); } catch {}
+    }, launch.timeoutMs);
+  }
+
+  // Cross-process marker — wrapper reads these on quit to show a
+  // confirmation dialog and to enumerate all in-flight hunts. One file
+  // per backend; the wrapper scans state/in-progress.*.json.
+  writeInProgressMarker(safeBackend, {
+    runId,
     pid: child.pid,
     started_at: startedAt,
-    config: currentRun.config,
+    config: runState.config,
   });
 
-  broadcast('start', { config: currentRun.config, startedAt });
-  pushLog(`▶ launching: topic=${safeTopic} depth=${safeDepth} preset=${safePreset} model=${orchestratorModel}`);
+  broadcast('start', { backend: safeBackend, runId, config: runState.config, startedAt, status: 'running' });
+
+  // The launch event replaces the old "▶ launching:" log line. The run.log
+  // header already records (backend, topic, depth, preset) — having a second
+  // copy in the live stream was duplicate noise. Now the launch event carries
+  // the fields in structured form for the panel header and nothing else.
+  emitEvent(safeBackend, makeEvent(EV.LAUNCH, {
+    runId,
+    backend: safeBackend,
+    topic: safeTopic,
+    depth: safeDepth,
+    preset: safePreset,
+    model: launch.modelLabel,
+  }));
+
+  // Phase polling: state.json is the authoritative phase source. Watch for
+  // changes during the run and emit PHASE events when the orchestrator's
+  // mark-phase.sh writes new values. Polling beats fs.watch for portability.
+  startPhaseWatcher(safeBackend, runId);
 
   let buffer = '';
   child.stdout.on('data', (chunk) => {
@@ -589,52 +2131,474 @@ async function startRun({ topic, depth, preset }) {
       buffer = buffer.slice(idx + 1);
       const evt = parseStreamLine(raw);
       if (!evt) continue;
-      // Capture the final result event's usage block — persisted on exit.
-      const usage = captureUsageFromResult(evt);
-      if (usage && currentRun) currentRun.usage = usage;
-      const summaryLines = summarizeStreamEvent(evt);
-      for (const line of summaryLines) {
-        if (line) pushLog(line);
+      // Capture the final usage block — persisted on exit.
+      const usage = launch.captureUsage(evt);
+      const cur = activeRuns.get(safeBackend);
+      if (usage && cur) {
+        cur.usage = {
+          ...usage,
+          duration_ms: usage.duration_ms ?? Date.now() - new Date(startedAt).getTime(),
+        };
+        appendRunUsageEvent(safeBackend, cur.usage, 'stream').catch(() => {});
+      }
+      const events = launch.summarizeEvent(evt, runState.parserCtx);
+      for (const ev of events) emitEvent(safeBackend, ev);
+    }
+  });
+
+  let stderrBuffer = '';
+  child.stderr.on('data', (chunk) => {
+    stderrBuffer += chunk.toString('utf-8');
+    let idx;
+    while ((idx = stderrBuffer.indexOf('\n')) !== -1) {
+      const raw = stderrBuffer.slice(0, idx);
+      stderrBuffer = stderrBuffer.slice(idx + 1);
+      for (const ev of summarizeStderrLine(raw, safeBackend, activeRuns.get(safeBackend))) {
+        emitEvent(safeBackend, ev);
       }
     }
   });
 
-  child.stderr.on('data', (chunk) => {
-    const text = chunk.toString('utf-8').trim();
-    if (text) pushLog(`[stderr] ${text.slice(0, 300)}`);
-  });
-
   child.on('exit', async (code, signal) => {
-    pushLog(`◼ exit code=${code} signal=${signal ?? '-'}`);
-    if (currentRun) {
-      // Persist before clearing — failed runs leave a forensic trail too.
-      const snapshot = currentRun;
-      if (snapshot.usage) await persistRunUsage(snapshot.usage);
-      await persistRunLogs(snapshot.logs, snapshot.config);
+    const stderrTail = stderrBuffer.trim();
+    if (stderrTail) {
+      for (const ev of summarizeStderrLine(stderrTail, safeBackend, activeRuns.get(safeBackend))) {
+        emitEvent(safeBackend, ev);
+      }
     }
-    await clearInProgressMarker();
+    emitEvent(safeBackend, makeEvent(EV.EXIT, { code, signal: signal ?? null }));
+    stopPhaseWatcher(safeBackend);
+    const snapshot = activeRuns.get(safeBackend);
+    if (snapshot) {
+      if (snapshot.timeout) clearTimeout(snapshot.timeout);
+      await persistRunBackend(safeBackend);
+      await persistRunTopic(safeBackend, snapshot.config.topic);
+      if (snapshot.usage) await persistRunUsage(safeBackend, snapshot.usage);
+      await persistRunLogs(safeBackend, snapshot.events, snapshot.config);
+    }
+    await clearInProgressMarker(safeBackend);
+    // If status was set to 'paused' before exit, surface that to the client
+    // so the panel renders the resume affordance instead of the closer card.
+    const pausedExit = snapshot?.status === 'paused';
     broadcast('done', {
+      backend: safeBackend,
       code,
       signal,
       durationMs: Date.now() - new Date(startedAt).getTime(),
+      status: pausedExit ? 'paused' : 'completed',
     });
-    currentRun = null;
+    activeRuns.delete(safeBackend);
   });
 
-  child.on('error', (err) => {
-    pushLog(`[spawn error] ${err.message}`);
-    broadcast('done', { code: -1, error: err.message });
-    currentRun = null;
+  child.on('error', async (err) => {
+    const cur = activeRuns.get(safeBackend);
+    if (cur?.timeout) clearTimeout(cur.timeout);
+    stopPhaseWatcher(safeBackend);
+    emitEvent(safeBackend, makeEvent(EV.ERROR, { source: 'spawn', text: err.message }));
+    broadcast('done', { backend: safeBackend, code: -1, error: err.message, status: 'errored' });
+    await clearInProgressMarker(safeBackend);
+    activeRuns.delete(safeBackend);
   });
 
-  return currentRun;
+  return runState;
 }
 
-function cancelRun() {
-  if (!currentRun) return false;
-  try { currentRun.child.kill('SIGTERM'); } catch {}
-  pushLog('✕ cancellation requested');
+// emitEvent is the funnel for everything reaching the panel. It also
+// updates derived per-run state (heartbeat timestamp, scouts-in-flight
+// counter, scout name table, spawn timestamps) so /api/runs/current can
+// serve fresh truth without re-deriving from the buffer on every poll.
+function emitEvent(backend, ev) {
+  const run = activeRuns.get(backend);
+  if (!run) return;
+  run.lastEventAt = Date.now();
+  if (ev.type === EV.AGENT_SPAWN) {
+    // Codex emits a "pending" spawn followed by the same logical spawn with a
+    // real receiver thread id (ready=true). Only count the second one so the
+    // counter doesn't double-bounce. Claude has one Task tool_use per agent.
+    if (run.config.backend === 'codex') {
+      if (ev.payload?.ready) run.scoutsInFlight += 1;
+    } else {
+      run.scoutsInFlight += 1;
+    }
+    // Assign a name (or pick up the existing one for this id) and stamp
+    // the spawn time. AGENT_RETURN reads spawnAt to compute "out for 3m".
+    const name = assignScoutName(run, ev);
+    if (name) ev.payload.agent_name = name;
+    if (!run.spawnTimes) run.spawnTimes = new Map();
+    if (ev.payload?.agent_id && !run.spawnTimes.has(ev.payload.agent_id)) {
+      run.spawnTimes.set(ev.payload.agent_id, Date.now());
+    }
+    // Best-effort persist on every change; cheap enough at the spawn rate
+    // we operate at (a few dozen per run, max).
+    persistScoutNames(run);
+  } else if (ev.type === EV.AGENT_RETURN) {
+    run.scoutsInFlight = Math.max(0, run.scoutsInFlight - 1);
+    // Resolve the scout's name from the per-run table (set at spawn).
+    const name = lookupScoutName(run, ev.payload?.agent_id);
+    if (name) ev.payload.agent_name = name;
+    // Compute how long the scout was out — drives the "(3m)" suffix on
+    // return rows. Falls back to null when we never saw the spawn (e.g.
+    // server restarted mid-run); the renderer handles null gracefully.
+    const spawnedAt = run.spawnTimes?.get(ev.payload?.agent_id);
+    if (spawnedAt) {
+      ev.payload.duration_ms = Date.now() - spawnedAt;
+      run.spawnTimes.delete(ev.payload.agent_id);
+    }
+    // Tag the outcome so the renderer can choose between "returned with
+    // 1 candidate", "returned empty", "timed out". Real candidate counts
+    // come from the candidates.ndjson watcher (it sees the full payload);
+    // here we just classify based on what the stream already gave us.
+    if (!ev.payload.outcome) {
+      const status = String(ev.payload?.status || '').toLowerCase();
+      if (status.includes('timeout') || status.includes('timed_out')) {
+        ev.payload.outcome = 'timeout';
+      } else if (ev.payload?.text && ev.payload.text.trim()) {
+        ev.payload.outcome = 'returned';
+      } else {
+        ev.payload.outcome = 'empty';
+      }
+    }
+  }
+  pushEvent(backend, ev);
+}
+
+function cancelRun(backend) {
+  const run = activeRuns.get(backend);
+  if (!run) return false;
+  run.status = 'cancelling';
+  try { run.child.kill('SIGTERM'); } catch {}
+  emitEvent(backend, makeEvent(EV.NOTICE, { severity: 'warn', text: 'cancellation requested' }));
   return true;
+}
+
+// Parse a saved run.log into structured events. Newer logs have a
+// `# format: structured-events-v1` directive in the header, after which
+// each non-comment line is a JSON event. Older logs (no format directive)
+// are flat text — synthesize legacy events so the renderer doesn't have
+// to know about two shapes.
+function parseStructuredRunLogLine(line) {
+  if (!line.startsWith('{')) return null;
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (!VALID_EVENT_TYPES.has(parsed.type)) return null;
+  const payload = parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)
+    ? parsed.payload
+    : {};
+  return {
+    ...parsed,
+    type: parsed.type,
+    ts: parsed.ts || null,
+    payload,
+  };
+}
+
+function parseRunLogToEvents(raw) {
+  const lines = raw.split('\n');
+  const events = [];
+  let inHeader = true;
+  let format = 'legacy';
+  let header = {};
+  for (const line of lines) {
+    if (inHeader) {
+      if (line.startsWith('# Repo Hunter run log')) {
+        const m = /— (.+)$/.exec(line);
+        if (m) header.runId = m[1];
+        continue;
+      }
+      if (line.startsWith('# config:')) {
+        // Multi-line topics break the naive `key=value` shape, so the topic
+        // value may run across header lines. parseTopicFromRunLog handles
+        // that — reuse it for the canonical topic, then use a small regex
+        // for the single-token fields.
+        const c = {};
+        const m1 = /backend=(\S+)/.exec(line);
+        if (m1) c.backend = m1[1];
+        const m2 = /depth=(\S+)/.exec(line);
+        if (m2) c.depth = m2[1];
+        const m3 = /preset=(\S+)/.exec(line);
+        if (m3) c.preset = m3[1];
+        // Defer topic to parseTopicFromRunLog (already used elsewhere) —
+        // it walks across header lines until it hits the next directive.
+        const topic = parseTopicFromRunLog(raw);
+        if (topic) c.topic = topic;
+        header.config = c;
+        continue;
+      }
+      if (line.startsWith('# captured:')) {
+        header.captured = line.replace('# captured:', '').trim();
+        continue;
+      }
+      if (line.startsWith('# format:')) {
+        format = line.replace('# format:', '').trim();
+        continue;
+      }
+      if (line.startsWith('# ---')) {
+        inHeader = false;
+        continue;
+      }
+      // Tolerate other comment lines in the header — skip them.
+      if (line.startsWith('#')) continue;
+      // Any non-comment line means we've crossed into the body without a
+      // separator; treat as legacy and parse from here.
+      inHeader = false;
+    }
+    if (!line) continue;
+    const structured = parseStructuredRunLogLine(line);
+    if (structured) {
+      events.push(structured);
+      continue;
+    }
+    // Legacy fallback — wrap the raw line in a synthetic event so the
+    // historical-mode renderer can show it identically to a typed event.
+    // The renderer keys off type === 'legacy' to skip class derivation.
+    events.push({ type: 'legacy', ts: null, payload: { text: line } });
+  }
+  return { format, header, events };
+}
+
+// progress.log lines look like: "ISO_TS [phase-start] wave1" or
+// "ISO_TS [phase-done] wave1". Used to backfill the phase ribbon for
+// historical (post-mortem) views.
+function parseProgressLog(raw) {
+  const out = [];
+  for (const line of raw.split('\n')) {
+    const m = /^(\S+)\s+\[(phase-start|phase-done)\]\s+(\S+)/.exec(line);
+    if (!m) continue;
+    out.push({ ts: m[1], status: m[2] === 'phase-done' ? 'done' : 'started', phase: m[3] });
+  }
+  return out;
+}
+
+// Resume a paused (or otherwise dead) run by re-launching the orchestrator
+// with RESUME=<TS> as the topic. The orchestrator's RESUME section reads
+// state.json and candidates.ndjson, skips finished phases, and continues.
+// Implementation wraps scripts/resume-run.sh so behaviour stays in one
+// place — that script also vets cross-backend concurrency.
+async function resumeRun(runId, backend) {
+  const safeBackend = backend && VALID_BACKENDS.has(backend) ? backend : (getRunBackend(runId) || 'claude');
+  if (activeRuns.has(safeBackend)) {
+    throw new Error(`a ${safeBackend} run is already in progress`);
+  }
+  // Verify the run dir exists with a state.json — that's the contract the
+  // resume script depends on.
+  const stateFile = path.join(DIGEST, runId, 'state.json');
+  const stateRaw = await safeRead(stateFile);
+  if (!stateRaw) throw new Error(`run not found or missing state.json: ${runId}`);
+
+  // Re-spawn through startRun's regular path with TOPIC=RESUME=<TS>. That
+  // way every code path that knows about a run (manifest, in-progress
+  // markers, SSE replay) sees a consistent run, just with a synthetic topic
+  // that the orchestrator interprets as resume.
+  const config = JSON.parse(stateRaw)?._resume_config || null;
+  // Pull the original run's config out of the paused sentinel if present —
+  // resumes should preserve depth/preset, not silently fall back to defaults.
+  const pausedRaw = await safeRead(path.join(DIGEST, runId, 'paused.json'));
+  let pausedCfg = null;
+  if (pausedRaw) { try { pausedCfg = JSON.parse(pausedRaw)?.config || null; } catch {} }
+  const fallbackConfig = { depth: 'standard', preset: 'balanced' };
+  const merged = {
+    depth:   pausedCfg?.depth   || fallbackConfig.depth,
+    preset:  pausedCfg?.preset  || fallbackConfig.preset,
+    backend: safeBackend,
+    topic:   `RESUME=${runId}`,
+  };
+  // Remove the sentinel so a successful resume drops the "paused" badge
+  // immediately — the new run is the authoritative ledger from here on.
+  try { await fs.unlink(path.join(DIGEST, runId, 'paused.json')); } catch {}
+  return await startRun(merged);
+}
+
+function pauseRun(backend) {
+  const run = activeRuns.get(backend);
+  if (!run) return false;
+  if (run.status !== 'running') return false;
+  run.status = 'paused';
+  // Drop a sentinel into the run dir so a page reload after pause still
+  // surfaces the Resume affordance. resumeRun() removes it. Asynchronous
+  // intentionally — pause shouldn't wait on the disk write.
+  fs.writeFile(
+    path.join(DIGEST, run.runId, 'paused.json'),
+    JSON.stringify({ paused_at: new Date().toISOString(), backend, config: run.config }, null, 2),
+  ).catch(() => {});
+  // SIGTERM is graceful — the orchestrator's checkpoints (state.json,
+  // candidates.ndjson, scout/*.json) are already on disk, so the resume
+  // path picks up exactly where this leaves off.
+  try { run.child.kill('SIGTERM'); } catch {}
+  emitEvent(backend, makeEvent(EV.NOTICE, { severity: 'info', text: 'paused — run will resume from checkpoints' }));
+  return true;
+}
+
+// state.json watcher — polled, not fs.watch, because fs.watch cross-platform
+// behavior is uneven and 1s polling adds nothing measurable to load. When
+// state.json's `phase` changes (or a `<phase>_complete` flips), we emit
+// PHASE events so the ribbon and headline can update from canonical truth
+// rather than tailing log lines.
+const phaseWatchers = new Map();
+function startPhaseWatcher(backend, runId) {
+  const stateFile = path.join(DIGEST, runId, 'state.json');
+  let lastPhase = null;
+  let lastCompleteSignature = '';
+  const tick = async () => {
+    const raw = await safeRead(stateFile);
+    if (!raw) return;
+    let s;
+    try { s = JSON.parse(raw); } catch { return; }
+    const run = activeRuns.get(backend);
+    if (!run) return;
+    // Capture the active phase + the set of completed flags so we can emit
+    // a single event per real change.
+    const completes = Object.keys(s)
+      .filter((k) => k.endsWith('_complete') && s[k] === true)
+      .sort()
+      .join('|');
+    if (s.phase && s.phase !== lastPhase) {
+      lastPhase = s.phase;
+      run.phase = s.phase;
+      run.phaseHistory.push({ phase: s.phase, status: 'started', ts: s.updated_at || new Date().toISOString() });
+      emitEvent(backend, makeEvent(EV.PHASE, { phase: s.phase, status: 'started' }));
+    }
+    if (completes !== lastCompleteSignature) {
+      // Find newly-completed phases (set difference). Emit one event per.
+      const before = new Set(lastCompleteSignature ? lastCompleteSignature.split('|') : []);
+      const after = new Set(completes ? completes.split('|') : []);
+      for (const k of after) {
+        if (before.has(k)) continue;
+        const phase = k.replace(/_complete$/, '');
+        run.phaseHistory.push({ phase, status: 'done', ts: s.updated_at || new Date().toISOString() });
+        emitEvent(backend, makeEvent(EV.PHASE, { phase, status: 'done' }));
+      }
+      lastCompleteSignature = completes;
+    }
+    // Tail candidates.ndjson — every new line is a scout return that
+    // dropped one or more candidates on disk. Each candidate inside a
+    // line's `payload` array becomes its own CANDIDATE event. We track
+    // the line cursor (not the byte offset) since rewrites are forbidden
+    // by the orchestrator's append-only contract.
+    try {
+      const cnd = await fs.readFile(path.join(DIGEST, runId, 'candidates.ndjson'), 'utf-8').catch(() => '');
+      const lines = cnd ? cnd.split('\n').filter((l) => l.trim()) : [];
+      run.candidatesCount = countCandidatePayloads(lines);
+      const seen = run.candidatesSeenLines || 0;
+      if (lines.length > seen) {
+        for (let i = seen; i < lines.length; i += 1) {
+          const events = parseCandidateLine(lines[i], run);
+          for (const ev of events) emitEvent(backend, ev);
+        }
+        run.candidatesSeenLines = lines.length;
+      }
+    } catch {}
+  };
+  const handle = setInterval(tick, 1000);
+  tick();
+  phaseWatchers.set(backend, handle);
+}
+function stopPhaseWatcher(backend) {
+  const h = phaseWatchers.get(backend);
+  if (h) clearInterval(h);
+  phaseWatchers.delete(backend);
+}
+
+function countCandidatePayloads(lines) {
+  let total = 0;
+  for (const rawLine of lines) {
+    try {
+      const row = JSON.parse(rawLine);
+      if (Array.isArray(row?.payload)) {
+        total += row.payload.filter((c) => c && typeof c === 'object').length;
+      }
+    } catch {}
+  }
+  return total;
+}
+
+// One candidates.ndjson line corresponds to one scout return; its
+// `payload` array can carry zero, one, or many actual candidates. We
+// emit one CANDIDATE event per real candidate, leaving the AGENT_RETURN
+// event itself to handle the empty/timeout case. Best-effort: any line
+// shape we can't parse is silently dropped — the source file is the
+// authoritative record, and a malformed line will already have
+// triggered an error elsewhere.
+function parseCandidateLine(rawLine, run) {
+  let row;
+  try { row = JSON.parse(rawLine); } catch { return []; }
+  const scoutId = row?.scout_id || null;
+  // Resolve the scout's friendly name in three preference levels:
+  //   1. The row already carries scout_name (append-candidate.sh resolved
+  //      it from scouts.json — this is the durable, post-mortem source).
+  //   2. The in-memory by-label map (live runs).
+  //   3. Falls back to null; the renderer shows the raw scout_id.
+  const named = (row?.scout_name && row.scout_name.trim())
+    || scoutByLabel(run, scoutId)
+    || null;
+  const payload = Array.isArray(row?.payload) ? row.payload : [];
+  const out = [];
+  for (const c of payload) {
+    if (!c || typeof c !== 'object') continue;
+    const repo = pickRepoLabel(c);
+    const url = pickRepoUrl(c) || null;
+    const headline = String(c.why || c.headline || c.title || c.summary || '').trim().slice(0, 200);
+    const confidence = numOrNull(c.confidence ?? c.conf ?? c.score);
+    const sourceKey = pickSourceKey(c);
+    out.push(makeEvent(EV.CANDIDATE, {
+      scout_id: scoutId,
+      // agent_label is what the renderer's scoutHandle uses to reach
+      // for an id when the friendly name is missing — making the
+      // candidate row read as "wave1-1 found owner/repo" instead of
+      // the placeholder "scout found owner/repo" when the orchestrator
+      // didn't pass the scout id as the Task description.
+      agent_label: scoutId,
+      agent_name: named,
+      wave: row?.wave ?? null,
+      query: row?.query ?? null,
+      repo,
+      url,
+      headline,
+      confidence,
+      source_key: sourceKey,
+    }));
+  }
+  return out;
+}
+function pickRepoLabel(c) {
+  if (typeof c.repo === 'string' && c.repo.includes('/')) return c.repo;
+  if (typeof c.full_name === 'string') return c.full_name;
+  if (c.owner && c.repo_name) return `${c.owner}/${c.repo_name}`;
+  if (typeof c.url === 'string') {
+    const m = /github\.com\/([^/]+\/[^/]+)/.exec(c.url);
+    if (m) return m[1];
+  }
+  if (typeof c.title === 'string') return c.title.slice(0, 64);
+  return 'candidate';
+}
+function pickRepoUrl(c) {
+  if (typeof c.url === 'string' && c.url.startsWith('http')) return c.url;
+  if (typeof c.html_url === 'string') return c.html_url;
+  return null;
+}
+function pickSourceKey(c) {
+  // owner/repo:path. Best-effort — meta.json's source_key is the
+  // canonical one once final_eval runs; here we reconstruct from
+  // whatever the scout already exposed.
+  const repo = pickRepoLabel(c);
+  const p = typeof c.path === 'string' ? c.path : null;
+  if (repo && p) return `${repo}:${p}`;
+  if (repo) return repo;
+  return null;
+}
+function numOrNull(x) {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : null;
+}
+// Scout id (orchestrator-side label like "wave1-1", "walk-foo-bar")
+// → friendly name. The label is the join key the orchestrator writes
+// into candidates.ndjson; the in-memory map gets populated at spawn
+// time when the orchestrator passes the scout_id as the Task spawn
+// description. Returns null when the join doesn't match — the renderer
+// falls back to the raw scout_id and the user still sees who found it.
+function scoutByLabel(run, label) {
+  if (!run?.scoutByLabel || !label) return null;
+  return run.scoutByLabel.get(label) ?? null;
 }
 
 // ─── HTTP routing ──────────────────────────────────────────────────
@@ -654,7 +2618,11 @@ async function readJsonBody(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const u = url.parse(req.url, true);
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const u = {
+      pathname: parsedUrl.pathname,
+      query: Object.fromEntries(parsedUrl.searchParams.entries()),
+    };
     let m;
 
     if (u.pathname === '/api/runs') {
@@ -664,23 +2632,103 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = await readJsonBody(req);
         const run = await startRun(body);
-        return send(res, 200, { ok: true, config: run.config, startedAt: run.startedAt });
+        return send(res, 200, {
+          ok: true,
+          backend: run.config.backend,
+          runId: run.runId,
+          config: run.config,
+          startedAt: run.startedAt,
+        });
       } catch (e) {
-        return send(res, currentRun ? 409 : 400, { error: e.message });
+        // 409 only when the conflict is "same backend already running"; any
+        // other failure is a 400 (bad input, missing CLI, etc.).
+        const status = /already in progress/.test(e.message) ? 409 : 400;
+        return send(res, status, { error: e.message });
       }
     }
-    if (u.pathname === '/api/runs/current') {
-      if (!currentRun) return send(res, 200, { idle: true });
-      return send(res, 200, {
-        idle: false,
-        config: currentRun.config,
-        startedAt: currentRun.startedAt,
-        logs: currentRun.logs.slice(-50),
-      });
+    if (u.pathname === '/api/runs/current' && req.method === 'GET') {
+      // Returns the in-flight run state for every supported backend. Each
+      // slot is null when idle. The UI iterates the map to render a panel
+      // per running hunt. We include derived state (phase, scouts-in-flight,
+      // candidates-so-far, last-event-at) so the panel chrome can stay fresh
+      // without re-deriving from the event buffer on every poll.
+      const out = { runs: {} };
+      for (const backend of VALID_BACKENDS) {
+        const r = activeRuns.get(backend);
+        out.runs[backend] = r ? {
+          backend,
+          runId: r.runId,
+          config: r.config,
+          startedAt: r.startedAt,
+          status: r.status,
+          phase: r.phase,
+          phaseHistory: r.phaseHistory,
+          scoutsInFlight: r.scoutsInFlight,
+          candidatesCount: r.candidatesCount,
+          lastEventAt: r.lastEventAt,
+          // Replay slice — small enough that the polling loop's reconcile
+          // path stays cheap, big enough to reseed an empty panel.
+          events: r.events.slice(-100),
+          // Scout name table — the chip strip and the error tray render
+          // names from the live event stream, but a reconcile after a
+          // reconnect needs the full table so old chips don't lose their
+          // signing.
+          scouts: r.scoutNames ? Object.fromEntries(r.scoutNames) : {},
+        } : null;
+      }
+      return send(res, 200, out);
+    }
+    if (u.pathname === '/api/runs/current/pause' && req.method === 'POST') {
+      // Graceful pause: SIGTERM the orchestrator. Its checkpoints (state.json,
+      // candidates.ndjson, scouts/*.json) are already on disk, so resuming
+      // later picks up where this leaves off via scripts/resume-run.sh.
+      const backend = u.query.backend;
+      if (!backend) return send(res, 400, { error: 'backend query param required' });
+      const did = pauseRun(backend);
+      return send(res, did ? 200 : 404, { paused: did, backend });
+    }
+    if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/resume$/)) && req.method === 'POST') {
+      try {
+        const result = await resumeRun(m[1], u.query.backend);
+        return send(res, 200, result);
+      } catch (e) {
+        const status = /already in progress/.test(e.message) ? 409
+                     : /not found/.test(e.message) ? 404
+                     : 400;
+        return send(res, status, { error: e.message });
+      }
+    }
+    if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/events$/))) {
+      // Historical-mode event stream for a finished run. Reads run.log and
+      // returns either the typed events (new format) or the legacy text
+      // lines (older format) so the panel can render either uniformly.
+      const ts = m[1];
+      const raw = await safeRead(path.join(DIGEST, ts, 'run.log'));
+      if (!raw) return send(res, 404, { error: 'no run.log saved for this run' });
+      const result = parseRunLogToEvents(raw);
+      // Also include the run's phase history (parsed from progress.log if
+      // present) so the historical-mode ribbon can fill in phase markers.
+      const progressRaw = await safeRead(path.join(DIGEST, ts, 'progress.log'));
+      result.phaseHistory = progressRaw ? parseProgressLog(progressRaw) : [];
+      // Manifest + usage feed the receipt header in historical mode.
+      const manifest = await getRun(ts);
+      result.manifest = manifest || null;
+      result.runId = ts;
+      return send(res, 200, result);
     }
     if (u.pathname === '/api/runs/current' && req.method === 'DELETE') {
-      const did = cancelRun();
-      return send(res, did ? 200 : 404, { cancelled: did });
+      // Per-backend cancel. ?backend=claude|codex required if any hunts are
+      // running; if omitted we cancel the first one we find (handles the UI
+      // case where exactly one is running and the user clicks "stop").
+      const backend = u.query.backend;
+      if (backend) {
+        const did = cancelRun(backend);
+        return send(res, did ? 200 : 404, { cancelled: did, backend });
+      }
+      const first = [...activeRuns.keys()][0];
+      if (!first) return send(res, 404, { cancelled: false });
+      const did = cancelRun(first);
+      return send(res, did ? 200 : 404, { cancelled: did, backend: first });
     }
     if (u.pathname === '/api/runs/stream') {
       res.writeHead(200, {
@@ -690,10 +2738,15 @@ const server = http.createServer(async (req, res) => {
         'X-Accel-Buffering': 'no',
       });
       res.write(': connected\n\n');
-      // replay any buffered logs
-      if (currentRun) {
-        for (const line of currentRun.logs) {
-          res.write(`event: log\ndata: ${JSON.stringify({ line })}\n\n`);
+      // Replay the start frame + any buffered events for every in-flight run,
+      // tagging each event with its backend so the UI can route to the
+      // right per-backend panel.
+      for (const [backend, r] of activeRuns) {
+        res.write(`event: start\ndata: ${JSON.stringify({
+          backend, runId: r.runId, config: r.config, startedAt: r.startedAt, status: r.status,
+        })}\n\n`);
+        for (const ev of r.events) {
+          res.write(`event: log\ndata: ${JSON.stringify({ backend, event: ev })}\n\n`);
         }
       }
       sseClients.add(res);
@@ -717,7 +2770,14 @@ const server = http.createServer(async (req, res) => {
       return send(res, gem ? 200 : 404, gem ?? { error: 'gem not found' });
     }
     if ((m = u.pathname.match(/^\/api\/buckets\/([^/]+)$/))) {
-      return send(res, 200, await getBucketGems(m[1]));
+      const runTs = u.query.run;
+      if (!runTs) return send(res, 400, { error: 'run query param required' });
+      return send(res, 200, await getBucketGems(m[1], runTs));
+    }
+    if (u.pathname === '/api/approved-gems') {
+      // Cross-run aggregation of approved gems — surfaces in ideas mode
+      // alongside actual ideas. Each gem appears once (most recent approval).
+      return send(res, 200, await getApprovedGemsCrossRun());
     }
     if (u.pathname === '/api/usage/summary') {
       const days = parseInt(u.query.days ?? '7', 10);
@@ -726,15 +2786,123 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/gems/status' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const { source_key, status, note } = body;
+        const { source_key, run_ts, status, note } = body;
         if (!source_key) return send(res, 400, { error: 'source_key required' });
-        const result = setGemStatus(source_key, status, note);
+        if (!run_ts)     return send(res, 400, { error: 'run_ts required' });
+        const result = setGemStatus(source_key, run_ts, status, note);
         return send(res, 200, result);
       } catch (e) {
         return send(res, 400, { error: e.message });
       }
     }
+    if (u.pathname === '/api/gems/notepad' && req.method === 'GET') {
+      const sourceKey = u.query.source_key;
+      if (!sourceKey) return send(res, 400, { error: 'source_key required' });
+      return send(res, 200, await getNotepad(sourceKey));
+    }
+    if (u.pathname === '/api/gems/notepad' && req.method === 'PUT') {
+      try {
+        const body = await readJsonBody(req);
+        if (!body.source_key) return send(res, 400, { error: 'source_key required' });
+        const result = await putNotepad(body.source_key, body.body || '');
+        return send(res, 200, result);
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (u.pathname === '/api/prompts' && req.method === 'GET') {
+      return send(res, 200, await listPrompts());
+    }
+    if (u.pathname === '/api/prompts' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const created = await createPrompt(body);
+        return send(res, 201, created);
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if ((m = u.pathname.match(/^\/api\/prompts\/([^/]+)$/)) && req.method === 'DELETE') {
+      const ok = await deletePrompt(m[1]);
+      return send(res, ok ? 200 : 404, { deleted: ok, id: m[1] });
+    }
+    if ((m = u.pathname.match(/^\/api\/settings\/prompts\/([^/]+)\/reset$/)) && req.method === 'POST') {
+      try {
+        const result = await resetOrchestratorPrompt(m[1]);
+        return send(res, 200, result);
+      } catch (e) {
+        const status = e.code === 'NO_RESET_SOURCE' ? 404 : 400;
+        return send(res, status, { error: e.message });
+      }
+    }
+    if ((m = u.pathname.match(/^\/api\/settings\/prompts\/([^/]+)$/))) {
+      if (req.method === 'GET') {
+        try {
+          return send(res, 200, await getOrchestratorPrompt(m[1]));
+        } catch (e) {
+          return send(res, 400, { error: e.message });
+        }
+      }
+      if (req.method === 'PUT') {
+        try {
+          const body = await readJsonBody(req);
+          const result = await saveOrchestratorPrompt(m[1], body.content);
+          return send(res, 200, result);
+        } catch (e) {
+          return send(res, 400, { error: e.message });
+        }
+      }
+    }
+    if (u.pathname === '/api/ideas' && req.method === 'GET') {
+      return send(res, 200, await listIdeas({
+        status:     u.query.status,
+        mode:       u.query.mode,
+        project:    u.query.project,
+        skill:      u.query.skill,
+        source_gem: u.query.source_gem,
+      }));
+    }
+    if (u.pathname === '/api/ideas' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const idea = await createIdea(body);
+        return send(res, 201, idea);
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if ((m = u.pathname.match(/^\/api\/ideas\/(\d+)$/))) {
+      const id = parseInt(m[1], 10);
+      if (req.method === 'GET') {
+        const idea = await getIdea(id);
+        return send(res, idea ? 200 : 404, idea ?? { error: 'idea not found' });
+      }
+      if (req.method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req);
+          const idea = await updateIdea(id, body);
+          return send(res, idea ? 200 : 404, idea ?? { error: 'idea not found' });
+        } catch (e) {
+          return send(res, 400, { error: e.message });
+        }
+      }
+      if (req.method === 'DELETE') {
+        const ok = await deleteIdea(id);
+        return send(res, ok ? 200 : 404, { deleted: ok, id });
+      }
+    }
     if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)$/))) {
+      if (req.method === 'DELETE') {
+        try {
+          const result = await deleteRun(m[1]);
+          return send(res, 200, result);
+        } catch (e) {
+          const status = /in progress/.test(e.message) ? 409
+                       : /not found/.test(e.message)   ? 404
+                       : 400;
+          return send(res, status, { error: e.message });
+        }
+      }
       const run = await getRun(m[1]);
       return send(res, run ? 200 : 404, run ?? { error: 'run not found' });
     }
@@ -761,22 +2929,69 @@ try {
   console.error('warning: state/init.sh failed at startup:', e.message);
 }
 
-// If a previous Node process died mid-hunt, the in-progress marker may
-// still be on disk falsely indicating a run is active. Clean it up — we
-// know there's no current child since we just started.
-clearInProgressMarker().catch(() => {});
+// Backfill topics from existing run.log files for runs that predate the
+// runs.topic column. Fire-and-forget — the UI just won't show the topic
+// row until the backfill completes for a given run, which is fine.
+backfillRunTopics().catch((e) => {
+  console.error('warning: backfillRunTopics failed:', e.message);
+});
+
+// If a previous Node process died mid-hunt, in-progress markers may
+// still be on disk falsely indicating runs are active. Clean them up —
+// we know there are no current children since we just started. Also
+// removes the legacy single-file marker (state/in-progress.json) from
+// older versions of the server.
+clearAllInProgressMarkers().catch(() => {});
+
+// Warm the scout name pool so the first spawn doesn't have to wait on
+// a disk read. Best-effort — if the file is missing we keep an empty
+// pool and assignScoutName falls back to a hex slice.
+loadScoutNamePool().catch(() => {});
 
 server.listen(PORT, () => {
   console.log(`repo-hunter viewer  →  http://localhost:${PORT}`);
   console.log(`  reading from ${DIGEST}`);
 });
 
-// graceful shutdown — kill any running child
-const stop = (sig) => {
-  if (currentRun) {
-    try { currentRun.child.kill('SIGTERM'); } catch {}
+function waitForChildExit(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    child.once('exit', resolve);
+    child.once('error', resolve);
+  });
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// graceful shutdown — kill any running children (one per active backend), give
+// their normal exit handlers a short window to persist logs and clear markers,
+// then remove any leftover markers so a killed server can't leave a sticky
+// quit dialog behind.
+let stopping = false;
+async function stop(sig) {
+  if (stopping) return;
+  stopping = true;
+
+  const runs = [...activeRuns.values()];
+  for (const r of runs) {
+    r.status = 'cancelling';
+    try { r.child.kill('SIGTERM'); } catch {}
   }
+
+  if (runs.length) {
+    await Promise.race([
+      Promise.all(runs.map((r) => waitForChildExit(r.child))),
+      delay(3000),
+    ]);
+  }
+  await clearAllInProgressMarkers();
+
+  const forceExit = setTimeout(() => process.exit(0), 1000);
+  forceExit.unref();
   server.close(() => process.exit(0));
-};
-process.on('SIGTERM', () => stop('SIGTERM'));
-process.on('SIGINT', () => stop('SIGINT'));
+}
+process.on('SIGTERM', () => { stop('SIGTERM').catch(() => process.exit(1)); });
+process.on('SIGINT', () => { stop('SIGINT').catch(() => process.exit(1)); });
