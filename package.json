@@ -5,6 +5,7 @@
   "description": "Overnight skill-hunting agent swarm with browseable digest viewer.",
   "scripts": {
     "start": "node viewer/server.mjs",
+    "test:hunt-tools": "node scripts/hunt-tools-smoke.mjs",
     "desktop:icons": "APP_NAME='Repo Hunter' APP_SLUG='repo-hunter' bash scripts/desktop-icons.sh",
     "desktop:build": "bash scripts/desktop-build.sh",
     "desktop:install": "bash scripts/desktop-install.sh",
