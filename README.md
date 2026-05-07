@@ -50,16 +50,16 @@ it can be added then. Until then: one hunter, one good app, focused.
 ## Running
 
 ```bash
-# launch the dock app
+# launch the dock app, then use + new run
 open "$HOME/Desktop/MyApps/Repo Hunter.app"
 
-# or kick off a hunt directly from terminal
-cd ~/Dev/Playground/repo-hunter
-claude "$(cat orchestrator/hunt.md)"
-
-# or start the viewer alone (no hunt)
+# or start the viewer alone (no hunt), then use + new run
 node viewer/server.mjs   # → http://localhost:5050
 ```
+
+Start hunts from the viewer whenever possible. That path applies the $10
+budget cap and writes the running-hunt marker used by the desktop quit dialog.
+The direct terminal launcher is a recovery path only.
 
 ## Layout
 
@@ -87,4 +87,4 @@ repo-hunter/
 v3 architecture: two-pass adaptive hunt with graph-walking, sequential wave-1
 to respect code-search rate limits, graph-walkers in parallel for cross-author
 discovery, Opus synthesizer for cross-gem meta-pattern extraction, persistent
-SQLite state with shortlist/adopting buckets for triaging findings.
+SQLite state with shortlist/approved/rejected buckets for triaging findings.

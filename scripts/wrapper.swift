@@ -2,7 +2,7 @@
 // .app bundle owns its window (and therefore its Dock icon, activation, and
 // single-instance semantics).
 //
-// Usage: wrapper <url> [app-name] [port] [pid-file] [polyfill-js-path]
+// Usage: wrapper <url> [app-name] [port] [pid-file] [polyfill-js-path] [project-root]
 //   url               — http(s) URL to load (typically http://localhost:PORT)
 //   app-name          — window title and Dock badge (e.g. "Momó Studio")
 //   port              — optional, used by Cmd+Q to sweep stragglers off the dev port
@@ -19,6 +19,8 @@
 //                       The polyfill is the agent's responsibility — see the
 //                       skill's `fsa-polyfill-template.js` for a worked
 //                       example. Pass an empty string to skip injection.
+//   project-root      — optional, absolute project path. Repo Hunter uses this
+//                       to find state/in-progress.<backend>.json on Cmd+Q.
 //
 // Build: swiftc -O wrapper.swift -o <out> -framework Cocoa -framework WebKit
 //
@@ -50,22 +52,26 @@ final class AppDelegate: NSObject,
     private let port: Int?
     private let pidFilePath: String?
     private let polyfillJSPath: String?
+    private let projectRootPath: String?
     private var window: NSWindow!
     private var webView: WKWebView!
     private var quittingViaWindowClose = false
+    private var stopAndQuitInProgress = false
 
     init(
         url: URL,
         appName: String,
         port: Int?,
         pidFilePath: String?,
-        polyfillJSPath: String?
+        polyfillJSPath: String?,
+        projectRootPath: String?
     ) {
         self.url = url
         self.appName = appName
         self.port = port
         self.pidFilePath = pidFilePath
         self.polyfillJSPath = polyfillJSPath
+        self.projectRootPath = projectRootPath
         super.init()
     }
 
@@ -317,11 +323,18 @@ final class AppDelegate: NSObject,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // If a hunt is in progress, ask the user what they want to do.
-        // The viewer server writes state/in-progress.json while a hunt is
-        // running, with config + pid; we read it here to surface the dialog.
-        if let info = readInProgressMarker() {
-            return showQuitWhileRunningDialog(info: info)
+        if stopAndQuitInProgress {
+            return .terminateNow
+        }
+
+        // If any hunts are in progress, ask the user what to do. The viewer
+        // server writes one marker per backend (state/in-progress.<backend>.json)
+        // while that backend's hunt is running. With Claude + Codex able to
+        // run side-by-side, there can be 1 or 2 markers; enumerate all of
+        // them so the dialog tells the user exactly what's at stake.
+        let hunts = readInProgressMarkers()
+        if !hunts.isEmpty {
+            return showQuitWhileRunningDialog(hunts: hunts)
         }
         if !quittingViaWindowClose {
             killServer()
@@ -329,20 +342,96 @@ final class AppDelegate: NSObject,
         return .terminateNow
     }
 
-    private func readInProgressMarker() -> [String: Any]? {
-        guard let pidPath = pidFilePath else { return nil }
-        // server writes <project>/state/in-progress.json — pidFilePath is
-        // ~/Library/Logs/<App>/server.pid; we need to walk to the project
-        // root via the run script's baked PROJECT_ROOT, but we don't have
-        // that here. Instead, read the env var the run script exports.
-        let envRoot = ProcessInfo.processInfo.environment["APPIFY_PROJECT_ROOT"]
-        let projectRoot = envRoot ?? deriveProjectRootFromPidPath(pidPath)
-        let markerPath = (projectRoot as NSString).appendingPathComponent("state/in-progress.json")
-        guard FileManager.default.fileExists(atPath: markerPath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: markerPath)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    private struct InProgressHunt {
+        let backend: String
+        let info: [String: Any]
+    }
+
+    private func readInProgressMarkers() -> [InProgressHunt] {
+        // The viewer writes <project>/state/in-progress.<backend>.json.
+        // We don't have the project root in argv — pidFilePath is
+        // ~/Library/Logs/<App>/server.pid — so the run script exports
+        // APPIFY_PROJECT_ROOT for us to read. Without it the dialog
+        // silently won't fire (which fails closed: the user just gets
+        // a normal quit instead of a dialog they expected).
+        guard let stateDir = projectStateDir() else { return [] }
+        let backends = ["claude", "codex"]
+        var out: [InProgressHunt] = []
+        for backend in backends {
+            let p = (stateDir as NSString).appendingPathComponent("in-progress.\(backend).json")
+            guard FileManager.default.fileExists(atPath: p),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+
+            if let serverSaysActive = serverReportsBackendActive(backend) {
+                if serverSaysActive {
+                    out.append(InProgressHunt(backend: backend, info: obj))
+                } else {
+                    // Stale marker: the viewer is alive and authoritative, and
+                    // it says this backend has no active run. Remove the marker
+                    // so Cmd+Q does not keep nagging on a completed hunt.
+                    try? FileManager.default.removeItem(atPath: p)
+                }
+                continue
+            }
+
+            // If the viewer cannot answer, fall back to the recorded process.
+            // This preserves the safety dialog during a wedged server, while
+            // still clearing markers whose orchestrator process is gone.
+            if markerPidIsAlive(obj) {
+                out.append(InProgressHunt(backend: backend, info: obj))
+            } else {
+                try? FileManager.default.removeItem(atPath: p)
+            }
+        }
+        return out
+    }
+
+    private func serverReportsBackendActive(_ backend: String) -> Bool? {
+        let scheme = url.scheme ?? "http"
+        let host = url.host ?? "localhost"
+        let portPart = url.port.map { ":\($0)" } ?? ""
+        let endpoint = "\(scheme)://\(host)\(portPart)/api/runs/current"
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        task.arguments = ["-fsS", "-m", "1", endpoint]
+
+        let out = Pipe()
+        task.standardOutput = out
+        task.standardError = Pipe()
+
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard task.terminationStatus == 0 else { return nil }
+
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        guard
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let runs = obj["runs"] as? [String: Any],
+            let value = runs[backend]
         else { return nil }
-        return obj
+
+        return !(value is NSNull)
+    }
+
+    private func markerPidIsAlive(_ info: [String: Any]) -> Bool {
+        let rawPid = info["pid"]
+        let pid: Int32?
+        if let n = rawPid as? NSNumber {
+            pid = n.int32Value
+        } else if let i = rawPid as? Int {
+            pid = Int32(i)
+        } else {
+            pid = nil
+        }
+        guard let pid = pid, pid > 1 else { return false }
+        return kill(pid, 0) == 0
     }
 
     private func deriveProjectRootFromPidPath(_ pidPath: String) -> String {
@@ -355,38 +444,171 @@ final class AppDelegate: NSObject,
     }
 
     private func showQuitWhileRunningDialog(
-        info: [String: Any]
+        hunts: [InProgressHunt]
     ) -> NSApplication.TerminateReply {
-        let cfg = info["config"] as? [String: Any]
-        let topic = (cfg?["topic"] as? String) ?? "current run"
-        let depth = (cfg?["depth"] as? String) ?? ""
-
         let alert = NSAlert()
-        alert.messageText = "A hunt is in progress."
-        alert.informativeText =
-            "Topic: \(topic)\(depth.isEmpty ? "" : " · \(depth)")\n\n"
-            + "If you stop and quit, partial results may be lost. "
-            + "You can also leave it running in the background — the window "
-            + "closes but the hunt keeps going. Open the app later to see results."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Continue in background")  // .alertFirstButtonReturn
-        alert.addButton(withTitle: "Stop hunt and quit")      // .alertSecondButtonReturn
-        alert.addButton(withTitle: "Cancel")                  // .alertThirdButtonReturn
+
+        if hunts.count == 1 {
+            let h = hunts[0]
+            let cfg = h.info["config"] as? [String: Any]
+            let topic = (cfg?["topic"] as? String) ?? "current run"
+            let depth = (cfg?["depth"] as? String) ?? ""
+            alert.messageText = "A \(h.backend) hunt is in progress."
+            alert.informativeText =
+                "Topic: \(topic)\(depth.isEmpty ? "" : " · \(depth)")\n\n"
+                + "If you stop and quit, partial results may be lost. "
+                + "You can also leave it running in the background — the window "
+                + "closes but the hunt keeps going. Open the app later to see results."
+            alert.addButton(withTitle: "Continue in background")  // .alertFirstButtonReturn
+            alert.addButton(withTitle: "Stop hunt and quit")      // .alertSecondButtonReturn
+            alert.addButton(withTitle: "Cancel")                  // .alertThirdButtonReturn
+        } else {
+            let lines: String = hunts.map { h -> String in
+                let cfg = h.info["config"] as? [String: Any]
+                let topic = (cfg?["topic"] as? String) ?? "?"
+                let depth = (cfg?["depth"] as? String) ?? ""
+                return "  • \(h.backend) — \(topic)\(depth.isEmpty ? "" : " · \(depth)")"
+            }.joined(separator: "\n")
+            alert.messageText = "\(hunts.count) hunts are in progress."
+            alert.informativeText =
+                "\(lines)\n\n"
+                + "If you stop and quit, partial results may be lost for all of "
+                + "them. You can also leave them running in the background — the "
+                + "window closes but the hunts keep going. Open the app later "
+                + "to see results."
+            alert.addButton(withTitle: "Continue in background")  // .alertFirstButtonReturn
+            alert.addButton(withTitle: "Stop all and quit")       // .alertSecondButtonReturn
+            alert.addButton(withTitle: "Cancel")                  // .alertThirdButtonReturn
+        }
 
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            // Background: hide window, leave server + child alive.
+            // Background: hide window, leave server + child(ren) alive.
             window?.orderOut(nil)
             return .terminateCancel
         case .alertSecondButtonReturn:
-            // Stop hunt and quit: kill the server tree (which kills the child).
-            killServer()
+            stopHuntsAndQuit(hunts: hunts)
             return .terminateNow
         default:
             // Cancel: do nothing.
             return .terminateCancel
         }
+    }
+
+    private func stopHuntsAndQuit(hunts: [InProgressHunt]) {
+        // Stop through the viewer first so it can persist logs and clear the
+        // marker it wrote. The direct server kill below remains the hard
+        // fallback for a wedged viewer.
+        stopAndQuitInProgress = true
+        for hunt in hunts {
+            requestCancelViaServer(backend: hunt.backend)
+        }
+        waitForMarkersToClear(backends: hunts.map { $0.backend }, timeoutSeconds: 5.0)
+
+        // If the server was too wedged to clear its marker, make the quit
+        // decision final: stop the recorded orchestrator pid and remove the
+        // stale marker before tearing down the viewer.
+        for hunt in hunts {
+            terminateMarkedPid(hunt)
+            removeMarkerFile(backend: hunt.backend)
+        }
+        killServer()
+    }
+
+    private func requestCancelViaServer(backend: String) {
+        let scheme = url.scheme ?? "http"
+        let host = url.host ?? "localhost"
+        let portPart = url.port.map { ":\($0)" } ?? ""
+        guard let encodedBackend = backend.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return
+        }
+        let endpoint = "\(scheme)://\(host)\(portPart)/api/runs/current?backend=\(encodedBackend)"
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        task.arguments = ["-fsS", "-m", "2", "-X", "DELETE", endpoint]
+        task.standardOutput = Pipe()
+        task.standardError = Pipe()
+        try? task.run()
+        task.waitUntilExit()
+    }
+
+    private func waitForMarkersToClear(backends: [String], timeoutSeconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            let anyStillPresent = backends.contains { backend in
+                guard let p = markerPath(backend: backend) else { return false }
+                return FileManager.default.fileExists(atPath: p)
+            }
+            if !anyStillPresent { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
+    private func terminateMarkedPid(_ hunt: InProgressHunt) {
+        let rawPid = hunt.info["pid"]
+        let pid: Int32?
+        if let n = rawPid as? NSNumber {
+            pid = n.int32Value
+        } else if let i = rawPid as? Int {
+            pid = Int32(i)
+        } else {
+            pid = nil
+        }
+        guard let pid = pid, pid > 1 else { return }
+        kill(pid, SIGTERM)
+    }
+
+    private func removeMarkerFile(backend: String) {
+        guard let p = markerPath(backend: backend) else { return }
+        try? FileManager.default.removeItem(atPath: p)
+    }
+
+    private func markerPath(backend: String) -> String? {
+        guard let stateDir = projectStateDir() else { return nil }
+        return (stateDir as NSString).appendingPathComponent("in-progress.\(backend).json")
+    }
+
+    private func projectStateDir() -> String? {
+        let envRoot = ProcessInfo.processInfo.environment["APPIFY_PROJECT_ROOT"]
+        let projectRoot: String
+        if let projectRootPath = projectRootPath, !projectRootPath.isEmpty {
+            projectRoot = projectRootPath
+        } else if let envRoot = envRoot, !envRoot.isEmpty {
+            projectRoot = envRoot
+        } else if let bundledRoot = projectRootFromBundledRunScript() {
+            projectRoot = bundledRoot
+        } else if let pidPath = pidFilePath {
+            projectRoot = deriveProjectRootFromPidPath(pidPath)
+        } else {
+            projectRoot = ""
+        }
+        if projectRoot.isEmpty { return nil }
+        return (projectRoot as NSString).appendingPathComponent("state")
+    }
+
+    private func projectRootFromBundledRunScript() -> String? {
+        let runPath = (Bundle.main.bundlePath as NSString)
+            .appendingPathComponent("Contents/MacOS/run")
+        guard let raw = try? String(contentsOfFile: runPath, encoding: .utf8) else {
+            return nil
+        }
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+            guard line.hasPrefix("PROJECT_ROOT=") else { continue }
+            var value = String(line.dropFirst("PROJECT_ROOT=".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
+                value.removeFirst()
+                value.removeLast()
+            } else if value.hasPrefix("'") && value.hasSuffix("'") && value.count >= 2 {
+                value.removeFirst()
+                value.removeLast()
+            }
+            return value.isEmpty ? nil : value
+        }
+        return nil
     }
 
     func applicationShouldHandleReopen(
@@ -433,6 +655,23 @@ final class AppDelegate: NSObject,
         alert.informativeText = message
         alert.runModal()
         completionHandler()
+    }
+
+    // Without this, WKWebView silently resolves window.confirm() to false —
+    // any "are you sure?" flow in the page (delete run, stop hunt, reset
+    // prompt) reads as a no-op to the user because the dialog never shows.
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = appName
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")      // .alertFirstButtonReturn → true
+        alert.addButton(withTitle: "Cancel")  // .alertSecondButtonReturn → false
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
     private func killServer() {
@@ -490,13 +729,14 @@ final class AppDelegate: NSObject,
 let arguments = CommandLine.arguments
 guard arguments.count >= 2, let url = URL(string: arguments[1]) else {
     FileHandle.standardError.write(
-        Data("usage: wrapper <url> [app-name] [port] [pid-file] [polyfill-js-path]\n".utf8))
+        Data("usage: wrapper <url> [app-name] [port] [pid-file] [polyfill-js-path] [project-root]\n".utf8))
     exit(2)
 }
 let appName = arguments.count >= 3 ? arguments[2] : "App"
 let port = arguments.count >= 4 ? Int(arguments[3]) : nil
 let pidFilePath = arguments.count >= 5 && !arguments[4].isEmpty ? arguments[4] : nil
 let polyfillJSPath = arguments.count >= 6 && !arguments[5].isEmpty ? arguments[5] : nil
+let projectRootPath = arguments.count >= 7 && !arguments[6].isEmpty ? arguments[6] : nil
 
 let app = NSApplication.shared
 let delegate = AppDelegate(
@@ -504,7 +744,8 @@ let delegate = AppDelegate(
     appName: appName,
     port: port,
     pidFilePath: pidFilePath,
-    polyfillJSPath: polyfillJSPath
+    polyfillJSPath: polyfillJSPath,
+    projectRootPath: projectRootPath
 )
 app.delegate = delegate
 app.setActivationPolicy(.regular)

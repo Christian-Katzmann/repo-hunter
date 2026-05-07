@@ -67,8 +67,10 @@ Replace `assets/repo-hunter-icon.svg` (or drop in a square PNG at ≥ 1024×1024
 - **WebKit, not Chromium.** No Chrome devtools (use `cmd-option-i` for Web Inspector); no Chromium-only Web APIs (none needed for this project).
 - **Universal binary.** Works on both arm64 and x86_64 Macs.
 - **Distribution to other users not supported.** Unsigned, no notarization, no auto-update.
-- **Placeholder icon.** Currently using appify's brand-token-derived SVG (rings on dark with ochre accent). Swap in a real brand mark when ready — process is documented in section 7.
+- **Brand-mark icon.** As of 2026-05-05 the launcher ships with the user-supplied Repo Hunter brand mark (jackal head + sparkle + wordmark). To replace, drop a new ≥1024×1024 square PNG at `assets/repo-hunter-icon.png` and re-run `npm run desktop:icons && npm run desktop:build && npm run desktop:install`.
 
 ## Decision history
 - **2026-05-03 (initial build):**
   Strategy A1 native Swift. Bundle id `com.user.repo-hunter`. Preferred port 5050 → fell back to 5051 at first launch (stale CLOSED sockets from preview server held 5050 in lsof; runtime port-fallback worked). Icon: appify placeholder generator (rings motif). Verification fully green except GUI checks (which the agent's environment can't satisfy).
+- **2026-05-05 (icon refresh):**
+  User supplied a finished brand mark (1254×1254 PNG: stylised jackal head with sparkle, "Repo Hunter" wordmark beneath). Replaced `assets/repo-hunter-icon.svg` (placeholder) with `assets/repo-hunter-icon.png`. PNG takes priority over SVG in `desktop-icons.sh`, so the SVG was removed to avoid stale-source confusion. `desktop:icons` regenerated the iconset, `desktop:build` rebuilt the bundle, `desktop:install` refreshed the Dock automatically (icon-bytes-changed path). Used the supplied composition as-is; mark + wordmark stay legible down to 64px in the iconset previews. To revert/swap: replace `assets/repo-hunter-icon.png` and re-run the three `desktop:*` commands.

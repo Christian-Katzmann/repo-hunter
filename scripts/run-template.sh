@@ -44,6 +44,14 @@ INSTALL_LOG="$LOG_DIR/install.log"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+listening_pids_on_port() {
+    lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true
+}
+
+is_port_listening() {
+    [ -n "$(listening_pids_on_port "$1")" ]
+}
+
 # --- PATH augmentation -------------------------------------------------
 # Finder/Dock launches start with bare PATH=/usr/bin:/bin. Cover every
 # common version-manager / language-toolchain bin path. Each entry is a
@@ -111,7 +119,7 @@ if [ -f "$PID_FILE" ] && [ -f "$PORT_FILE" ]; then
     REATTACH_OK=0
 
     if kill -0 "$EXPECTED_PID" 2>/dev/null; then
-        LISTENERS="$(lsof -ti tcp:"$EXPECTED_PORT" 2>/dev/null || true)"
+        LISTENERS="$(listening_pids_on_port "$EXPECTED_PORT")"
         if [ -n "$LISTENERS" ]; then
             # Walk descendants up to 4 levels (pnpm → node → node → next-server).
             DESCENDANTS="$EXPECTED_PID"
@@ -147,7 +155,7 @@ fi
 if [ -z "$CHOSEN_PORT" ]; then
     # Scan from PREFERRED_PORT upward for the first free port.
     for p in $(seq "$PREFERRED_PORT" "$((PREFERRED_PORT + 50))"); do
-        if ! lsof -i tcp:"$p" >/dev/null 2>&1; then
+        if ! is_port_listening "$p"; then
             CHOSEN_PORT="$p"
             break
         fi
@@ -180,7 +188,7 @@ if [ -z "$CHOSEN_PORT" ]; then
     # Stage 1: port is bound (any process listening counts).
     READY=0
     for _ in $(seq 1 120); do
-        if lsof -i tcp:"$CHOSEN_PORT" >/dev/null 2>&1; then
+        if is_port_listening "$CHOSEN_PORT"; then
             READY=1
             break
         fi
@@ -230,4 +238,4 @@ if [ ! -x "$WRAPPER" ]; then
 fi
 
 export APPIFY_PROJECT_ROOT="$PROJECT_ROOT"
-exec "$WRAPPER" "$URL" "$APP_NAME" "$CHOSEN_PORT" "$PID_FILE" "$POLYFILL_PATH"
+exec "$WRAPPER" "$URL" "$APP_NAME" "$CHOSEN_PORT" "$PID_FILE" "$POLYFILL_PATH" "$PROJECT_ROOT"

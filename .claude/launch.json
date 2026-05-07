@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "viewer",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["viewer/server.mjs"],
+      "port": 5050,
+      "autoPort": true
+    }
+  ]
+}

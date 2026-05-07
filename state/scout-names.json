@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "comment": "Scout name pool. Ordinary Scandinavian first names only, with a Danish bias. Conservative rule: if a name sounds like an international database entry, a rare old curiosity, or a technical edge case, leave it out. Used by viewer/server.mjs to assign one memorable handle per scout spawn; per-run assignments are persisted to digest/runs/<TS>/scouts.json.",
+  "rules": "Edit-friendly. Add or remove names at will; duplicates silently dedupe. Reserved labels: 'The Orchestrator' and 'The Editor'. Do not add either as a scout name.",
+  "names": [
+    "Adam", "Agnes", "Agnete", "Aksel", "Albert", "Alfred", "Alma", "Amalie", "Amanda", "Anders", "Andreas", "Anette",
+    "Anja", "Anna", "Anne", "Anni", "Annie", "Anita", "Anton", "Arne", "Arthur", "Asger", "Asta", "Astrid",
+    "August", "Axel", "Benjamin", "Bent", "Bente", "Berit", "Bettina", "Birger", "Birgit", "Birte", "Birthe", "Bjarne",
+    "Bjørn", "Bo", "Bodil", "Brian", "Brit", "Britta", "Camilla", "Carl", "Carla", "Carsten", "Cecilie", "Charlotte",
+    "Chris", "Christian", "Christina", "Christine", "Clara", "Claus", "Dagmar", "Dan", "Daniel", "David", "Dennis", "Diana",
+    "Ditte", "Dorte", "Dorthe", "Ebba", "Ebbe", "Edith", "Egon", "Eigil", "Einar", "Ejnar", "Elin", "Elisabeth",
+    "Ella", "Ellen", "Else", "Emil", "Emilie", "Emma", "Erik", "Erna", "Ernst", "Esther", "Eva", "Felix",
+    "Finn", "Flemming", "Frank", "Frede", "Frederik", "Freja", "Frida", "Gerd", "Gerda", "Gert", "Gitte", "Gorm",
+    "Grete", "Grethe", "Gudrun", "Gunnar", "Gustav", "Hanne", "Hanna", "Hans", "Harald", "Harry", "Heidi", "Helen",
+    "Helene", "Helga", "Helle", "Henning", "Henriette", "Henrik", "Henry", "Herman", "Hilda", "Hilde", "Holger", "Hugo",
+    "Ib", "Ida", "Inge", "Inger", "Ingrid", "Irene", "Ivan", "Jacob", "Jakob", "Jan", "Janne", "Janni",
+    "Jens", "Jeppe", "Jesper", "Jette", "Johan", "Johanne", "Johannes", "John", "Johnny", "Jonna", "Jørn", "Jørgen",
+    "Julie", "Jytte", "Kaj", "Kai", "Karen", "Karin", "Karina", "Karl", "Karla", "Karsten", "Kasper", "Katrine",
+    "Keld", "Kirsten", "Kjeld", "Klaus", "Knud", "Kristian", "Kristina", "Kristine", "Kurt", "Lars", "Lasse", "Laura",
+    "Lea", "Leif", "Lene", "Leo", "Line", "Lis", "Lise", "Lisbeth", "Liv", "Lone", "Louise", "Lucas",
+    "Mads", "Magnus", "Maj", "Maja", "Malene", "Maria", "Marianne", "Marie", "Maren", "Margit", "Margrethe", "Mark",
+    "Martin", "Mathias", "Mathilde", "Mette", "Michael", "Michelle", "Mie", "Mikkel", "Mille", "Mogens", "Mona", "Morten",
+    "Nanna", "Niels", "Nikolaj", "Nina", "Noah", "Nora", "Ole", "Olga", "Oliver", "Oskar", "Otto", "Ove",
+    "Palle", "Patrick", "Paul", "Per", "Pernille", "Peter", "Pia", "Poul", "Preben", "Randi", "Rasmus", "Rene",
+    "René", "Rikke", "Rita", "Robert", "Rolf", "Rune", "Ruth", "Sanne", "Sara", "Sebastian", "Signe", "Sigrid",
+    "Simon", "Sofie", "Sonja", "Sten", "Steen", "Stig", "Sune", "Susanne", "Svend", "Sven", "Søren", "Tanja",
+    "Thea", "Thomas", "Tine", "Tina", "Tobias", "Tom", "Tommy", "Torben", "Tove", "Trine", "Troels", "Uffe",
+    "Ulla", "Valdemar", "Vera", "Verner", "Vibeke", "Victor", "Viggo", "Vilhelm", "Villy", "Vivi", "Åge", "Åse",
+    "Annika", "Arvid", "Bengt", "Britt", "Cecilia", "Dag", "Fredrik", "Göran", "Håkan", "Inga", "Kari", "Kjell",
+    "Knut", "Lennart", "Linnea", "Mats", "Mikael", "Nils", "Ola", "Olle", "Siv", "Stina", "Svein", "Tore",
+    "Ulf"
+  ]
+}

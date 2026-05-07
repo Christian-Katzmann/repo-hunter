@@ -4,9 +4,19 @@ assets/icons/
 state/findings.db
 state/findings.db-*
 state/in-progress.json
+state/prompt-snapshots/
 digest/runs/
 
 # OS / editor cruft
 .DS_Store
 *.swp
 *.swo
+
+# Stray stderr captures at repo root from `gh search code` redirection typos
+# (files named 50, 100, 200, 400, 500, 2024-01-01, etc. at the root).
+# The .adx/verification.json `paths-no-junk` probe also flags these.
+/[0-9]
+/[0-9][0-9]
+/[0-9][0-9][0-9]
+/[0-9][0-9][0-9][0-9]
+/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]

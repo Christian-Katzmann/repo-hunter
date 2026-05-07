@@ -48,11 +48,15 @@ fi
 kill_tree() {
     local pid=$1
     [ -z "$pid" ] && return
-    kill -0 "$pid" 2>/dev/null || return
+    kill -0 "$pid" 2>/dev/null || return 0
     for child in $(pgrep -P "$pid" 2>/dev/null); do
         kill_tree "$child"
     done
     kill -TERM "$pid" 2>/dev/null || true
+}
+
+listening_pids_on_port() {
+    lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true
 }
 
 # Three-stage cleanup for one port:
@@ -71,16 +75,16 @@ sweep_port() {
         kill_tree "$(cat "$pid_file")"
         closed_local=1
     fi
-    for p in $(lsof -ti tcp:"$port" 2>/dev/null); do
+    for p in $(listening_pids_on_port "$port"); do
         kill_tree "$p"
         closed_local=1
     done
-    if lsof -ti tcp:"$port" >/dev/null 2>&1; then
+    if [ -n "$(listening_pids_on_port "$port")" ]; then
         for _ in 1 2 3; do
-            [ -z "$(lsof -ti tcp:"$port" 2>/dev/null)" ] && break
+            [ -z "$(listening_pids_on_port "$port")" ] && break
             sleep 0.5
         done
-        for p in $(lsof -ti tcp:"$port" 2>/dev/null); do
+        for p in $(listening_pids_on_port "$port"); do
             kill -KILL "$p" 2>/dev/null || true
             closed_local=1
         done
