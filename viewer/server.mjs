@@ -51,6 +51,17 @@ import {
 import { deriveSourceKey } from '../scripts/search-tool.mjs';
 
 const PORT = parseInt(process.env.PORT ?? '5050', 10);
+
+// Step 2.3 — soft per-run cost cap. The env var is the default the new-run
+// modal pre-fills; the user can override per-run or clear it for "no cap"
+// (the SDK's --max-budget-usd and the BudgetTracker hard cap still apply).
+// Cap is in USD; 0/empty/non-positive disables the soft cap.
+const RAW_MAX_BUDGET = process.env.REPO_HUNTER_MAX_BUDGET;
+const DEFAULT_COST_CAP_USD = (() => {
+  if (RAW_MAX_BUDGET == null || RAW_MAX_BUDGET === '') return null;
+  const n = Number(RAW_MAX_BUDGET);
+  return Number.isFinite(n) && n > 0 ? n : null;
+})();
 const VIEWER = import.meta.dirname;
 const ROOT = path.resolve(VIEWER, '..');
 const DIGEST = path.join(ROOT, 'digest', 'runs');
@@ -2375,6 +2386,61 @@ async function routeUsageToBudget(backend, usage, runState) {
       try { active?.kill('SIGTERM'); } catch {}
     }
   }
+  // Step 2.3 — soft cost cap. Independent of the BudgetTracker transitions;
+  // checked against the same authoritative spend snapshot. Fires its own
+  // notice + flips runState.costCapStopped so the exit handler can stamp
+  // 'cap-stopped' onto the closer card. We send an 80% heads-up once before
+  // the kill so the captain can intervene (raise cap, pause, let it finish).
+  const cap = runState.costCapUsd;
+  if (cap != null && cap > 0 && !runState.costCapStopped) {
+    const total = Number(snap.total_spent_usd) || 0;
+    if (!runState.capWarnFired && total >= cap * 0.8 && total < cap) {
+      runState.capWarnFired = true;
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'warn',
+        source: 'budget',
+        signal: 'cost_cap_warn',
+        text: `cost cap warning — $${total.toFixed(2)} of $${cap.toFixed(2)} (${Math.round((total / cap) * 100)}%); raise the cap or expect auto-stop`,
+        budget: snap,
+        cap_usd: cap,
+      }));
+    }
+    if (total >= cap) {
+      runState.costCapStopped = true;
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'error',
+        source: 'budget',
+        signal: 'cost_cap_stop',
+        text: `cost cap reached — $${total.toFixed(2)} of $${cap.toFixed(2)}; auto-stopping`,
+        budget: snap,
+        cap_usd: cap,
+      }));
+      // Drop a paused.json so resume picks up the original config (depth,
+      // preset, picker trio) instead of falling back to defaults. The
+      // closer card's "raise cap & resume" hits the same resume endpoint
+      // as a normal paused run.
+      try {
+        await fs.writeFile(
+          path.join(DIGEST, runState.runId, 'paused.json'),
+          JSON.stringify({
+            paused_at: new Date().toISOString(),
+            backend,
+            config: runState.config,
+            cap_stopped: true,
+            cap_usd: cap,
+          }, null, 2),
+        );
+      } catch {
+        // Best-effort — without the sentinel, resume falls back to
+        // defaults (still recoverable, just less faithful to the original
+        // config). The cap-stop notice above is the user-visible truth.
+      }
+      const active = runState.phaseSlot === 'synthesis'
+        ? runState.synthChild
+        : runState.child;
+      try { active?.kill('SIGTERM'); } catch {}
+    }
+  }
   await refreshBudgetMarker(backend, runState);
 }
 
@@ -2432,7 +2498,7 @@ async function precompileAssignments(runId, { searchBackend, topic, depth, prese
   ], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf-8' });
 }
 
-async function startRun({ topic, depth, preset, backend, models, budget }) {
+async function startRun({ topic, depth, preset, backend, models, budget, costCapUsd }) {
   if (!VALID_BACKENDS.has(backend)) {
     throw new Error('backend required: choose claude or codex');
   }
@@ -2467,6 +2533,22 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
   // so we stash both on runState and the second-phase spawn uses them.
   const roleModels = resolveRoleModels(safeBackend, safePreset, models || {});
   const resolvedBudget = resolveBudget(safePreset, budget || {});
+
+  // Step 2.3 — soft per-run cost cap (auto-stop). Caller may pass a number;
+  // otherwise the env default applies. Clamp to a sensible upper bound of
+  // the resolved hard_cap_usd — a user-set soft cap above the hard cap can
+  // never fire, so silently snap it down rather than letting the panel show
+  // "0%" progress against an unreachable target.
+  let resolvedCostCap = null;
+  if (costCapUsd != null && costCapUsd !== '') {
+    const n = Number(costCapUsd);
+    if (Number.isFinite(n) && n > 0) resolvedCostCap = n;
+  } else if (DEFAULT_COST_CAP_USD != null) {
+    resolvedCostCap = DEFAULT_COST_CAP_USD;
+  }
+  if (resolvedCostCap != null && resolvedCostCap > resolvedBudget.hard_cap_usd) {
+    resolvedCostCap = resolvedBudget.hard_cap_usd;
+  }
 
   // For Codex, the prompt template's CODEX_*_MODEL placeholders get the
   // per-role values too. Falls back to the preset defaults if a role's
@@ -2601,6 +2683,16 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
     phaseSlot: 'orchestrator', // 'orchestrator' | 'synthesis'
     synthChild: null,
     synthLaunched: false,
+    // Step 2.3 — soft cap & auto-stop bookkeeping. costCapUsd is the
+    // user-visible auto-stop threshold (null when no soft cap is set).
+    // costCapStopped flips true the moment we SIGTERM the active child
+    // because spend crossed the cap; the exit handler reads it to map
+    // finalStatus → 'cap-stopped' so the closer card can speak specifically
+    // ("auto-stopped at $X cap") rather than masquerading as a generic
+    // 'cancelled'. capWarnFired prevents repeating the 80% warning.
+    costCapUsd: resolvedCostCap,
+    costCapStopped: false,
+    capWarnFired: false,
   };
   activeRuns.set(safeBackend, runState);
 
@@ -2631,7 +2723,7 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
     budget: { ...runState.tracker.snapshot(), synth_model: runState.synthModel },
   });
 
-  broadcast('start', { backend: safeBackend, runId, config: runState.config, startedAt, status: 'running' });
+  broadcast('start', { backend: safeBackend, runId, config: runState.config, startedAt, status: 'running', costCapUsd: runState.costCapUsd ?? null });
 
   // The launch event replaces the old "▶ launching:" log line. The run.log
   // header already records (backend, topic, depth, preset) — having a second
@@ -2717,16 +2809,19 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
     //   - Codex backend (synthesis runs inline today; Phase 4)
     //   - DEPTH=quick (no synth pass)
     //   - Already paused/cancelling/hard-capped — finalize as normal
+    //   - Cost-capped (Step 2.3) — the captain said "stop spending"; honor it
     //   - Synthesis already ran (defensive — shouldn't happen)
     const pausedExit = snapshot?.status === 'paused';
     const cancelling = snapshot?.status === 'cancelling';
     const hardCapped = snapshot?.tracker?.hardCapFired;
+    const capStopped = !!snapshot?.costCapStopped;
     const shouldFireSynth =
       snapshot &&
       safeBackend === 'claude' &&
       !pausedExit &&
       !cancelling &&
       !hardCapped &&
+      !capStopped &&
       !snapshot.synthLaunched &&
       snapshot.config.depth !== 'quick';
 
@@ -2754,13 +2849,19 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
     // Map exit reason → closer status. The old code reported every
     // non-paused exit as 'completed' — a crash, OOM, or non-zero exit
     // would render the green "Hunt complete" closer card. Truth ranking:
+    //   cost-cap auto-stopped  → cap-stopped (server-initiated soft-cap kill)
     //   paused-set-before-exit → paused (resume affordance)
-    //   status was cancelling → cancelled (user-initiated stop)
-    //   signal-driven exit    → cancelled (SIGTERM, SIGKILL)
-    //   non-zero exit code    → errored (crash, OOM, throw)
-    //   else                  → completed
+    //   status was cancelling  → cancelled (user-initiated stop)
+    //   signal-driven exit     → cancelled (SIGTERM, SIGKILL)
+    //   non-zero exit code     → errored (crash, OOM, throw)
+    //   else                   → completed
+    // cap-stopped is ranked above 'cancelled' because the user-facing
+    // closer should say "we stopped because of *your* cap" rather than
+    // hiding the cap reason behind a generic cancellation. capStopped is
+    // already in scope from the synthesis-trigger block above.
     const finalStatus =
-      pausedExit          ? 'paused'
+      capStopped          ? 'cap-stopped'
+      : pausedExit        ? 'paused'
       : cancelling        ? 'cancelled'
       : signal            ? 'cancelled'
       : code !== 0        ? 'errored'
@@ -2771,6 +2872,10 @@ async function startRun({ topic, depth, preset, backend, models, budget }) {
       signal,
       durationMs: Date.now() - new Date(startedAt).getTime(),
       status: finalStatus,
+      // Step 2.3 — when finalStatus is 'cap-stopped', the closer card needs
+      // the cap value + total spend to explain the auto-stop in dollars.
+      costCapUsd: snapshot?.costCapUsd ?? null,
+      totalSpentUsd: snapshot?.tracker?.snapshot?.()?.total_spent_usd ?? null,
     });
     activeRuns.delete(safeBackend);
   });
@@ -2955,12 +3060,15 @@ async function launchSynthesisPhase(backend, runState, runStartedAt) {
     }
     await clearInProgressMarker(backend);
     await clearRunBudgetFile(backend);
-    // Same truth-ranking as the orchestrator exit handler: cancelling →
-    // cancelled, signal → cancelled, non-zero → errored, else completed.
-    // Keeps the closer card honest for stops that arrive during synth.
+    // Same truth-ranking as the orchestrator exit handler: cap-stopped →
+    // cap-stopped, cancelling → cancelled, signal → cancelled, non-zero →
+    // errored, else completed. Keeps the closer card honest for stops
+    // that arrive during synth (Step 2.3 — cost-cap can fire mid-synth).
     const cancellingSynth = snapshot?.status === 'cancelling';
+    const synthCapStopped = !!snapshot?.costCapStopped;
     const synthStatus =
-      cancellingSynth ? 'cancelled'
+      synthCapStopped ? 'cap-stopped'
+      : cancellingSynth ? 'cancelled'
       : signal        ? 'cancelled'
       : code !== 0    ? 'errored'
       :                 'completed';
@@ -2970,6 +3078,8 @@ async function launchSynthesisPhase(backend, runState, runStartedAt) {
       signal,
       durationMs: Date.now() - new Date(runStartedAt).getTime(),
       status: synthStatus,
+      costCapUsd: snapshot?.costCapUsd ?? null,
+      totalSpentUsd: snapshot?.tracker?.snapshot?.()?.total_spent_usd ?? null,
     });
     activeRuns.delete(backend);
   });
@@ -3225,7 +3335,7 @@ function parseProgressLog(raw) {
 // state.json and candidates.ndjson, skips finished phases, and continues.
 // Implementation wraps scripts/resume-run.sh so behaviour stays in one
 // place — that script also vets cross-backend concurrency.
-async function resumeRun(runId, backend) {
+async function resumeRun(runId, backend, overrides = {}) {
   const safeBackend = backend && VALID_BACKENDS.has(backend) ? backend : (getRunBackend(runId) || 'claude');
   if (activeRuns.has(safeBackend)) {
     throw new Error(`a ${safeBackend} run is already in progress`);
@@ -3256,6 +3366,11 @@ async function resumeRun(runId, backend) {
     // user who launched on Opus synth would silently restart on whatever
     // the preset's default model happens to be.
     models:  pausedCfg?.models || undefined,
+    // Step 2.3 — cap-stopped resumes need a fresh cap or the resumed run
+    // would re-trigger the same auto-stop. Caller passes the user's new
+    // value; null/undefined means "no soft cap on the resumed run".
+    ...(Object.prototype.hasOwnProperty.call(overrides, 'costCapUsd')
+        ? { costCapUsd: overrides.costCapUsd } : {}),
   };
   // Remove the sentinel so a successful resume drops the "paused" badge
   // immediately — the new run is the authoritative ledger from here on.
@@ -3558,6 +3673,7 @@ const server = http.createServer(async (req, res) => {
           runId: run.runId,
           config: run.config,
           startedAt: run.startedAt,
+          costCapUsd: run.costCapUsd ?? null,
         });
       } catch (e) {
         // 409 only when the conflict is "same backend already running"; any
@@ -3565,6 +3681,47 @@ const server = http.createServer(async (req, res) => {
         const status = /already in progress/.test(e.message) ? 409 : 400;
         return send(res, status, { error: e.message });
       }
+    }
+    if (u.pathname === '/api/runs/defaults' && req.method === 'GET') {
+      // Step 2.3 — the new-run modal pre-fills its "max spend" input from
+      // this endpoint. Returning a real number means "the env set a soft
+      // cap"; null means "no soft cap by default, leave the input blank".
+      return send(res, 200, {
+        defaultCostCapUsd: DEFAULT_COST_CAP_USD,
+      });
+    }
+    if ((m = u.pathname.match(/^\/api\/runs\/current\/cost-cap$/)) && req.method === 'POST') {
+      // Step 2.3 — let the panel raise/lower/clear the soft cap mid-run by
+      // clicking the cap vital. Body: { costCapUsd: number|null }. A null
+      // (or 0/negative) value clears the cap; positive numbers re-arm.
+      // The exit handler still maps to 'cap-stopped' if a kill has already
+      // landed — we don't try to undo an in-flight SIGTERM.
+      const backend = u.query.backend;
+      if (!backend) return send(res, 400, { error: 'backend query param required' });
+      const run = activeRuns.get(backend);
+      if (!run) return send(res, 404, { error: 'no active run' });
+      const body = await readJsonBody(req);
+      const raw = body?.costCapUsd;
+      let next = null;
+      if (raw != null && raw !== '') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > 0) next = Math.min(n, run.tracker?.budget?.hard_cap_usd ?? n);
+      }
+      run.costCapUsd = next;
+      // Re-arm the 80% warning whenever the cap changes — a fresh higher
+      // cap should fire its own warning if spend already sits in the new
+      // 80–100 band, instead of silently moving the line.
+      run.capWarnFired = false;
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'info',
+        source: 'budget',
+        signal: 'cost_cap_set',
+        text: next == null
+          ? 'cost cap cleared — no soft auto-stop'
+          : `cost cap set to $${next.toFixed(2)}`,
+        cap_usd: next,
+      }));
+      return send(res, 200, { ok: true, backend, costCapUsd: next });
     }
     if (u.pathname === '/api/runs/current' && req.method === 'GET') {
       // Returns the in-flight run state for every supported backend. Each
@@ -3591,6 +3748,10 @@ const server = http.createServer(async (req, res) => {
           // BudgetTracker.snapshot() already lives in the runState; this
           // is just the missing wire to the panel.
           budget: r.tracker?.snapshot?.() ?? null,
+          // Step 2.3 — soft per-run cost cap (auto-stop threshold). null
+          // when no soft cap is set; the panel falls back to hard_cap_usd
+          // for the cap-progress vital in that case.
+          costCapUsd: r.costCapUsd ?? null,
           // Replay slice — small enough that the polling loop's reconcile
           // path stays cheap, big enough to reseed an empty panel.
           events: r.events.slice(-100),
@@ -3621,7 +3782,12 @@ const server = http.createServer(async (req, res) => {
     }
     if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/resume$/)) && req.method === 'POST') {
       try {
-        const result = await resumeRun(m[1], u.query.backend);
+        // Body is optional — used for cap-stopped resumes (Step 2.3) so
+        // the user can hand a new soft cap into the resumed run without
+        // re-tripping the same auto-stop.
+        let overrides = {};
+        try { overrides = (await readJsonBody(req)) || {}; } catch { overrides = {}; }
+        const result = await resumeRun(m[1], u.query.backend, overrides);
         return send(res, 200, result);
       } catch (e) {
         const status = /already in progress/.test(e.message) ? 409
@@ -3676,6 +3842,7 @@ const server = http.createServer(async (req, res) => {
       for (const [backend, r] of activeRuns) {
         res.write(`event: start\ndata: ${JSON.stringify({
           backend, runId: r.runId, config: r.config, startedAt: r.startedAt, status: r.status,
+          costCapUsd: r.costCapUsd ?? null,
         })}\n\n`);
         for (const ev of r.events) {
           res.write(`event: log\ndata: ${JSON.stringify({ backend, event: ev })}\n\n`);

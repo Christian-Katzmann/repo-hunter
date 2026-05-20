@@ -163,6 +163,20 @@
           <button type="button" class="ghost run-panel-copy-summary" title="Copy a markdown summary of this run (config + stats + scout breakdown)">copy summary</button>
           <button type="button" class="ghost run-panel-copy-diagnostic" title="Copy a clean diagnostic snapshot for sharing">copy diagnostic</button>
         </div>
+        <!--
+          Step 2.3 — noteworthy-when-collapsed chip. Visible only when the
+          panel is collapsed AND noteworthy events accumulated since the
+          last expand: first candidate, first error, status change to
+          errored/paused/cap-stopped. Bundled count. Click expands the
+          panel and resets the counter. Hidden when count is 0.
+        -->
+        <button class="run-panel-noteworthy" type="button"
+          hidden aria-live="polite"
+          title="New activity since you collapsed the panel — click to expand">
+          <span class="run-panel-noteworthy-dot" aria-hidden="true"></span>
+          <span class="run-panel-noteworthy-count">0</span>
+          <span class="run-panel-noteworthy-label">new</span>
+        </button>
         <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
         <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
         <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
@@ -282,6 +296,20 @@
           <button type="button" class="ghost run-panel-copy-summary" title="Copy a markdown summary of this run (config + stats + scout breakdown)">copy summary</button>
           <button type="button" class="ghost run-panel-copy-diagnostic" title="Copy a clean diagnostic snapshot for sharing">copy diagnostic</button>
         </div>
+        <!--
+          Step 2.3 — noteworthy-when-collapsed chip. Visible only when the
+          panel is collapsed AND noteworthy events accumulated since the
+          last expand: first candidate, first error, status change to
+          errored/paused/cap-stopped. Bundled count. Click expands the
+          panel and resets the counter. Hidden when count is 0.
+        -->
+        <button class="run-panel-noteworthy" type="button"
+          hidden aria-live="polite"
+          title="New activity since you collapsed the panel — click to expand">
+          <span class="run-panel-noteworthy-dot" aria-hidden="true"></span>
+          <span class="run-panel-noteworthy-count">0</span>
+          <span class="run-panel-noteworthy-label">new</span>
+        </button>
         <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
         <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
         <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
@@ -466,6 +494,25 @@
               <select id="model-synthesis" name="model-synthesis"></select>
             </label>
           </div>
+        </div>
+
+        <!--
+          Step 2.3 — soft cost cap. The orchestrator already has a hard cap
+          derived from preset + budget pools; this is a captain-facing
+          auto-stop that fires earlier, with a friendly closer card. Leave
+          the input blank for "no soft cap" (the preset's hard cap still
+          governs). Pre-fills from REPO_HUNTER_MAX_BUDGET when set on the
+          server, otherwise empty.
+        -->
+        <div class="field">
+          <span class="field-label">Max spend ($) <span class="field-label-opt">— optional</span></span>
+          <span class="field-hint">
+            Soft auto-stop. The hunt SIGTERMs cleanly when total cost crosses this number.
+            Leave blank to let the preset's hard cap decide.
+          </span>
+          <input id="cost-cap" name="cost-cap" type="number" inputmode="decimal"
+            min="0" step="0.5" placeholder="e.g. 5" class="cost-cap-input"
+            autocomplete="off">
         </div>
 
         <div class="run-safety-note">

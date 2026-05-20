@@ -38,7 +38,7 @@ Each step activates a skill or runs a command and pastes a short prompt. The pro
 ### Phase 2 — Command Center: dials a captain wants
 
 - [x] Step 2.1 — Status surfaces: spend velocity, GH rate-limit, ETA range, per-phase elapsed, density toggle
-- [ ] Step 2.2 — Above-the-log: scout roster, filter-by-scout, top-finds rail
+- [x] Step 2.2 — Above-the-log: scout roster, filter-by-scout, top-finds rail
 - [ ] Step 2.3 — During-run guardrails: cost-cap auto-stop, quiet detector, noteworthy-when-collapsed
 
 ### Phase 3 — Learning Surface: the terminal teaches and rehearses

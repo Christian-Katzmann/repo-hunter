@@ -2392,6 +2392,9 @@ const runPanelEls = (() => {
       filterBar:     el.querySelector('.run-panel-filter'),
       filterName:    el.querySelector('.run-panel-filter-name'),
       filterClear:   el.querySelector('.run-panel-filter-clear'),
+      // Session 4 / Step 2.3 — noteworthy-when-collapsed chip
+      noteworthy:        el.querySelector('.run-panel-noteworthy'),
+      noteworthyCountEl: el.querySelector('.run-panel-noteworthy-count'),
     };
   }
   return out;
@@ -2516,7 +2519,51 @@ function emptyPanelState() {
     scoutFilterLabel: null,
     rosterCollapsed: false,
     railCollapsed: false,
+    // ─── Session 4 / Step 2.3 — during-run guardrails ────────────────
+    //
+    // Soft cost cap per run (mirror of server's runState.costCapUsd). The
+    // panel reads this for the cap-progress vital and the closer card; null
+    // means "no soft cap, use the hard cap fallback the BudgetTracker
+    // exposes via st.budget.hard_cap_usd".
+    costCapUsd: null,
+    // Quiet detector bookkeeping. The heartbeat tick reads heartbeatState
+    // (its previous tick value) to spot the quiet→silent transition, and
+    // checks quietNoticeShown to avoid re-injecting the inline notice. The
+    // quietNoticeRow ref lets us auto-clear the row the moment a candidate
+    // arrives — silence has been resolved, the explainer is now stale.
+    heartbeatState: 'idle',
+    quietNoticeShown: false,
+    quietNoticeRow: null,
+    // Noteworthy-when-collapsed bookkeeping. The chip on the collapsed bar
+    // bundles noteworthy events into a single count. seenCandidates /
+    // seenErrors / lastStatus track what we've already accounted for so a
+    // late re-render or reconcile doesn't double-count. The count zeroes
+    // on every expand; the chip itself hides when count === 0.
+    noteworthyCount: 0,
+    noteworthySeenCandidates: 0,
+    noteworthySeenErrors: 0,
+    noteworthyLastStatus: null,
   };
+}
+
+// Step 2.3 — server-supplied default for the soft cost cap. Loaded once
+// on first modal open and reused; if the env var changes after the viewer
+// boots, a tab refresh re-fetches it. null means "no default; leave input
+// blank" — the brief leans toward MAX_BUDGET env as the source of truth.
+let costCapDefaultUsd = null;
+let costCapDefaultLoaded = false;
+async function loadCostCapDefault() {
+  if (costCapDefaultLoaded) return costCapDefaultUsd;
+  try {
+    const data = await api('/api/runs/defaults');
+    if (data && Number.isFinite(Number(data.defaultCostCapUsd))) {
+      costCapDefaultUsd = Number(data.defaultCostCapUsd);
+    }
+  } catch {
+    // Silent — the input just stays blank, which means "no soft cap".
+  }
+  costCapDefaultLoaded = true;
+  return costCapDefaultUsd;
 }
 
 function openModal() {
@@ -2525,6 +2572,18 @@ function openModal() {
   } else {
     modal.setAttribute('open', '');
   }
+  // Reset the cost-cap input on every open so it doesn't carry stale text
+  // forward from a cancelled session, then pre-fill with the env default
+  // (when set). Fire-and-forget — by the time the user fills the rest of
+  // the form, the value is there.
+  const capInput = document.getElementById('cost-cap');
+  if (capInput) capInput.value = '';
+  loadCostCapDefault().then(() => {
+    const input = document.getElementById('cost-cap');
+    if (input && !input.value && costCapDefaultUsd != null) {
+      input.value = String(costCapDefaultUsd);
+    }
+  });
   // Hard reset the picker on every open so the slash-popover and its
   // "+ new" sub-form start fresh — covers the case where the modal was
   // dismissed via Esc or a form submit, paths that don't always run our
@@ -2922,6 +2981,10 @@ $('#new-run-form').addEventListener('submit', async (e) => {
   const preset  = modal.querySelector('input[name="preset"]:checked')?.value;
   const models  = readPickerTrio();
   const saveTopic = $('#topic-save')?.checked;
+  // Step 2.3 — optional soft cost cap (auto-stop). Blank means "no soft
+  // cap"; the server still enforces the preset's hard cap independently.
+  const capRaw = $('#cost-cap')?.value?.trim();
+  const costCapUsd = capRaw ? Number(capRaw) : null;
   const submit  = $('#new-run-submit');
   submit.disabled = true;
   submit.textContent = 'starting…';
@@ -2948,7 +3011,7 @@ $('#new-run-form').addEventListener('submit', async (e) => {
       data = await api('/api/runs/new', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic, depth, preset, backend, models }),
+        body: JSON.stringify({ topic, depth, preset, backend, models, costCapUsd }),
       });
     } catch (err) {
       // No panel exists yet to surface the error — render the message
@@ -2963,6 +3026,7 @@ $('#new-run-form').addEventListener('submit', async (e) => {
       config: data.config || { topic: topic || 'skills-hunt', depth, preset, backend, models },
       runId: data.runId || null,
       startedAt: data.startedAt || null,
+      costCapUsd: data.costCapUsd ?? costCapUsd,
     });
   } finally {
     submit.disabled = false;
@@ -3208,6 +3272,7 @@ function phaseSummaryFor(st) {
   if (st.status === 'completed') return 'Done: Hunt complete.';
   if (st.status === 'cancelled') return 'Stopped: Hunt stopped.';
   if (st.status === 'errored') return 'Stopped: Hunt errored.';
+  if (st.status === 'cap-stopped') return 'Auto-stopped: cost cap reached.';
   if (st.status === 'paused') return 'Paused: Resume when ready.';
   const phase = st.phase;
   const copy = PHASE_SUMMARY_COPY[phase];
@@ -3413,6 +3478,45 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
   els.toggle.addEventListener('click', () => {
     const isCollapsed = els.root.classList.toggle('collapsed');
     els.toggle.textContent = isCollapsed ? 'expand' : 'collapse';
+    // Step 2.3 — expand zeroes the noteworthy chip (the user has seen the
+    // panel again, so any "N new" debt clears). The chip element re-hides
+    // via renderNoteworthyChip's count check.
+    if (!isCollapsed) {
+      const st = runPanelState[backend];
+      if (st) {
+        st.noteworthyCount = 0;
+        renderNoteworthyChip(backend);
+      }
+    }
+  });
+
+  // Step 2.3 — noteworthy chip click: expand the panel and reset the count.
+  // Cheap event-listener attach (not delegation) since the chip is a stable
+  // child of the bar from page load.
+  els.noteworthy?.addEventListener('click', () => {
+    const st = runPanelState[backend];
+    if (st) st.noteworthyCount = 0;
+    els.root.classList.remove('collapsed');
+    els.toggle.textContent = 'collapse';
+    renderNoteworthyChip(backend);
+  });
+
+  // Step 2.3 — cap-vital click: open an inline prompt to edit the soft cap
+  // mid-run. Delegated because vitals are re-rendered via innerHTML on
+  // every heartbeat tick, so anything attached to the cap span itself
+  // would get blown away. We listen on the stable parent and key off
+  // data-clickable.
+  els.vitals?.addEventListener('click', (e) => {
+    const capEl = e.target.closest('.vital.cap[data-clickable="true"]');
+    if (!capEl) return;
+    openCostCapEditor(backend);
+  });
+  els.vitals?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const capEl = e.target.closest('.vital.cap[data-clickable="true"]');
+    if (!capEl) return;
+    e.preventDefault();
+    openCostCapEditor(backend);
   });
 
   // ── copy buttons (Session 3 features 7 + 8) ──
@@ -4669,7 +4773,7 @@ function syncRunPanelsWrapVisibility() {
 
 // showRunPanel resets a panel for a brand-new run. Called both from SSE
 // 'start' (live mode) and from the page-level run loader (historical mode).
-function showRunPanel(backend, { config, runId, startedAt, status = 'running', mode = 'live' }) {
+function showRunPanel(backend, { config, runId, startedAt, status = 'running', mode = 'live', costCapUsd = null }) {
   const els = runPanelEls[backend];
   if (!els) return;
   // When a new live run starts, dismiss any sibling backend's panel
@@ -4696,6 +4800,11 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   st.status = status;
   st.mode = mode;
   st.lastEventAt = Date.now();
+  // Step 2.3 — surface the soft cost cap on the panel state so the cap
+  // vital can switch its label/zone math, and the closer card has the
+  // number to quote if the run auto-stops. null means "no soft cap".
+  st.costCapUsd = (costCapUsd != null && Number.isFinite(Number(costCapUsd)))
+    ? Number(costCapUsd) : null;
   runPanelState[backend] = st;
 
   els.root.hidden = false;
@@ -4725,6 +4834,10 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   if (els.railGrid) els.railGrid.innerHTML = '';
   if (els.rail) els.rail.hidden = true;
   if (els.filterBar) els.filterBar.hidden = true;
+  // Step 2.3 — reset the noteworthy chip on every fresh panel mount. A
+  // brand-new run starts with a clean slate; any leftover count from a
+  // previous run would otherwise look like fresh activity.
+  if (els.noteworthy) els.noteworthy.hidden = true;
   // Apply persisted roster/rail collapse choice (per-backend) before any
   // first render so the strip doesn't flash open on a fresh hunt.
   st.rosterCollapsed = readSavedRosterCollapsed(backend);
@@ -5971,6 +6084,7 @@ function deriveStatusText(st) {
   if (st.status === 'cancelled')  return 'Hunt stopped';
   if (st.status === 'completed')  return 'Hunt complete';
   if (st.status === 'errored')    return 'Hunt errored';
+  if (st.status === 'cap-stopped') return 'Auto-stopped at cost cap';
   const phase = st.phase;
   const scouts = st.scoutsInFlight || 0;
   if (phase === 'setup')                  return 'Setting up the hunt…';
@@ -6042,16 +6156,30 @@ function renderStatusRow(backend) {
   const velocityHtml = (velocity != null)
     ? `<span class="vital velocity" title="Avg spend across the last 60s"><span class="vital-label">$/min</span><span class="vital-value">$${velocity.toFixed(2)}</span></span>`
     : '';
-  // Cap progress: cost spent vs hard_cap_usd. Authoritative source is
-  // st.budget (server BudgetTracker), with a fallback to (st.cost / 10) so
-  // the bar still draws something before the first server budget tick.
-  const cap = Number(st.budget?.hard_cap_usd) || null;
+  // Cap progress: cost spent vs the operative cap. Step 2.3 added a
+  // user-settable soft cap (st.costCapUsd) that fires the auto-stop; when
+  // set, that's what the bar tracks toward. When unset, we fall back to
+  // the BudgetTracker's hard_cap_usd so the bar still shows budget burn.
+  // Clicking the vital while live opens an inline prompt to edit the soft
+  // cap (or set one when none exists).
+  const softCap = Number(st.costCapUsd);
+  const hardCap = Number(st.budget?.hard_cap_usd) || null;
+  const cap = (Number.isFinite(softCap) && softCap > 0) ? softCap : hardCap;
+  const isSoft = (Number.isFinite(softCap) && softCap > 0);
   const spent = Number(st.budget?.total_spent_usd ?? st.cost) || 0;
+  const isLive = (st.mode === 'live' && st.status === 'running');
   let capHtml = '';
   if (cap != null && cap > 0) {
     const pct = Math.min(100, Math.max(0, Math.round((spent / cap) * 100)));
     const zone = pct >= 95 ? 'critical' : pct >= 80 ? 'warn' : 'ok';
-    capHtml = `<span class="vital cap" data-zone="${zone}" title="Spent $${spent.toFixed(2)} of the $${cap.toFixed(0)} run cap"><span class="vital-label">cap</span><span class="vital-bar" aria-hidden="true"><span class="vital-bar-fill" style="width:${pct}%"></span></span><span class="vital-value">${pct}%</span></span>`;
+    const title = isSoft
+      ? `Soft cap (auto-stop) — spent $${spent.toFixed(2)} of $${cap.toFixed(2)}${isLive ? ' · click to edit' : ''}`
+      : `Spent $${spent.toFixed(2)} of the $${cap.toFixed(0)} run cap${isLive ? ' · click to add a soft cap' : ''}`;
+    capHtml = `<span class="vital cap" data-zone="${zone}" data-soft="${isSoft}" data-clickable="${isLive}" title="${title}" role="${isLive ? 'button' : 'group'}" tabindex="${isLive ? '0' : '-1'}"><span class="vital-label">cap</span><span class="vital-bar" aria-hidden="true"><span class="vital-bar-fill" style="width:${pct}%"></span></span><span class="vital-value">${pct}%</span></span>`;
+  } else if (isLive) {
+    // No cap at all yet — still surface a clickable affordance so the
+    // captain can set one mid-run without digging through menus.
+    capHtml = `<span class="vital cap" data-clickable="true" title="Click to add a soft auto-stop cap" role="button" tabindex="0"><span class="vital-label">cap</span><span class="vital-value">add</span></span>`;
   }
   // GitHub search rate-limit — fetched server-side every 30s; null until
   // the first poll completes. Display goes amber under 100 and red under 10.
@@ -6078,15 +6206,29 @@ function renderStatusRow(backend) {
   ].filter(Boolean).join('');
   els.vitals.innerHTML = vitals;
   // Heartbeat state. Live mode only.
+  let nextHeartbeat;
   if (st.mode === 'live' && st.status === 'running') {
     const silent = Date.now() - st.lastEventAt;
-    if (silent < 30_000)       els.heartbeat.dataset.state = 'alive';
-    else if (silent < 120_000) els.heartbeat.dataset.state = 'quiet';
-    else                       els.heartbeat.dataset.state = 'silent';
+    if (silent < 30_000)       nextHeartbeat = 'alive';
+    else if (silent < 120_000) nextHeartbeat = 'quiet';
+    else                       nextHeartbeat = 'silent';
   } else if (st.mode === 'paused' || st.status === 'paused') {
-    els.heartbeat.dataset.state = 'paused';
+    nextHeartbeat = 'paused';
   } else {
-    els.heartbeat.dataset.state = 'idle';
+    nextHeartbeat = 'idle';
+  }
+  els.heartbeat.dataset.state = nextHeartbeat;
+  // Step 2.3 — quiet detector. Fire the inline notice on the quiet→silent
+  // transition AND only if no candidates have landed. Auto-clear handled in
+  // handleStreamEvent when the first candidate arrives.
+  if (nextHeartbeat !== st.heartbeatState) {
+    if (nextHeartbeat === 'silent'
+        && st.heartbeatState === 'quiet'
+        && (st.candidatesCount || 0) === 0
+        && !st.quietNoticeShown) {
+      injectQuietNotice(backend);
+    }
+    st.heartbeatState = nextHeartbeat;
   }
 }
 
@@ -6099,6 +6241,146 @@ function formatElapsed(ms) {
   if (m < 60) return `${m}m${sec ? ' ' + sec + 's' : ''}`;
   const h = Math.floor(m / 60);
   return `${h}h ${m % 60}m`;
+}
+
+// ─── Step 2.3 — during-run guardrail helpers ─────────────────
+//
+// Three small surfaces, all read-only against canonical state:
+//   - openCostCapEditor: mid-run cap edit via the existing soft-cap endpoint.
+//   - injectQuietNotice / clearQuietNotice: quiet→silent inline explainer.
+//   - bumpNoteworthy / renderNoteworthyChip: collapsed-bar new-events chip.
+
+async function openCostCapEditor(backend) {
+  const st = runPanelState[backend];
+  if (!st || st.mode !== 'live' || st.status !== 'running') return;
+  const cur = (st.costCapUsd != null) ? String(st.costCapUsd) : '';
+  // window.prompt is the smallest move that fits the in-panel feel — the
+  // proper inline editor lands later if this turns out to be a hot path.
+  // Blank or "0" or "off" clears the cap. The server still enforces the
+  // hard cap independently, so a cleared soft cap is genuinely "no soft
+  // stop, hard cap as before" — never "no protection at all".
+  const raw = window.prompt(
+    'Soft auto-stop ($). Leave blank to clear; the preset hard cap still applies.',
+    cur,
+  );
+  if (raw === null) return; // user cancelled
+  const trimmed = raw.trim();
+  let next = null;
+  if (trimmed !== '' && trimmed.toLowerCase() !== 'off') {
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n <= 0) {
+      // Silent reject — telling the user via the same prompt window would
+      // close it; opening a second prompt is uglier than a no-op + console.
+      console.warn('[cap edit] ignored non-positive value:', trimmed);
+      return;
+    }
+    next = n;
+  }
+  try {
+    const data = await api(`/api/runs/current/cost-cap?backend=${encodeURIComponent(backend)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ costCapUsd: next }),
+    });
+    if (data && Object.prototype.hasOwnProperty.call(data, 'costCapUsd')) {
+      st.costCapUsd = data.costCapUsd ?? null;
+    } else {
+      st.costCapUsd = next;
+    }
+    renderStatusRow(backend);
+  } catch (e) {
+    console.warn('[cap edit] failed:', e);
+  }
+}
+
+function injectQuietNotice(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  if (!els?.log || !st) return;
+  if (st.quietNoticeShown) return;
+  const topic = (st.config?.topic || 'this topic').trim();
+  const row = document.createElement('div');
+  row.className = 'log-row notice-quiet';
+  row.dataset.eventType = 'notice';
+  row.dataset.state = 'muted';
+  row.dataset.showIn = 'focus'; // appears at every density
+  const time = document.createElement('span');
+  time.className = 'log-time';
+  time.textContent = formatStampHHMM(Date.now());
+  row.appendChild(time);
+  const stripe = document.createElement('span');
+  stripe.className = 'log-stripe';
+  stripe.setAttribute('aria-hidden', 'true');
+  row.appendChild(stripe);
+  const content = document.createElement('span');
+  content.className = 'log-content';
+  content.textContent = `Scouts searching for "${topic}", nothing matching yet — try broadening the topic or lowering the confidence threshold.`;
+  row.appendChild(content);
+  els.log.appendChild(row);
+  st.quietNoticeShown = true;
+  st.quietNoticeRow = row;
+}
+
+function clearQuietNotice(backend) {
+  const st = runPanelState[backend];
+  if (!st || !st.quietNoticeRow) return;
+  const row = st.quietNoticeRow;
+  if (row.parentElement) row.parentElement.removeChild(row);
+  st.quietNoticeRow = null;
+}
+
+// Bump the noteworthy counter and re-render the chip. Safe to call from
+// any event handler; renderNoteworthyChip ignores increments while the
+// panel is expanded (those events are already in view).
+function bumpNoteworthy(backend, n = 1) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els?.root) return;
+  if (!els.root.classList.contains('collapsed')) return;
+  st.noteworthyCount = (st.noteworthyCount || 0) + n;
+  renderNoteworthyChip(backend);
+}
+
+function renderNoteworthyChip(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  if (!els?.noteworthy || !st) return;
+  const count = st.noteworthyCount || 0;
+  const collapsed = els.root.classList.contains('collapsed');
+  // Hide the chip whenever the panel is open OR there's nothing to surface.
+  // Expanding the panel zeroes the count via the toggle handler, so the
+  // count-only check would be enough — the collapsed gate is belt-and-braces
+  // for the rare path where the panel transitions back into view without
+  // running through the toggle (status reconcile, page nav).
+  if (!collapsed || count === 0) {
+    els.noteworthy.hidden = true;
+    return;
+  }
+  els.noteworthy.hidden = false;
+  if (els.noteworthyCountEl) els.noteworthyCountEl.textContent = String(count);
+  els.noteworthy.title = `${count} new event${count === 1 ? '' : 's'} since you collapsed the panel — click to expand`;
+}
+
+// Detect noteworthy event additions during a streamed event. Called from
+// handleStreamEvent after the per-type bookkeeping has already updated
+// st.candidatesCount / st.errors.length / etc., so the comparison is
+// against the previous "noteworthy seen" snapshot. Status changes are
+// handled separately at handleStreamDone time.
+function captureNoteworthyFromEvent(backend) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els?.root) return;
+  const collapsed = els.root.classList.contains('collapsed');
+  // Track seenCandidates/seenErrors even when expanded so the next collapse
+  // does not surface backlog from events the user already saw live.
+  const curCands  = st.candidatesCount || 0;
+  const curErrors = (st.errors || []).length;
+  const newCands  = Math.max(0, curCands  - (st.noteworthySeenCandidates || 0));
+  const newErrors = Math.max(0, curErrors - (st.noteworthySeenErrors || 0));
+  st.noteworthySeenCandidates = curCands;
+  st.noteworthySeenErrors     = curErrors;
+  if (!collapsed) return;
+  if (newCands + newErrors > 0) bumpNoteworthy(backend, newCands + newErrors);
 }
 
 // Heartbeat tick — re-renders every status row once a second so the
@@ -6393,10 +6675,11 @@ function renderCloserCard(backend) {
   if (status === 'running' || status === 'idle') { els.closer.hidden = true; return; }
 
   const titleByStatus = {
-    completed: 'Hunt complete',
-    paused:    'Hunt paused',
-    cancelled: 'Hunt stopped',
-    errored:   'Hunt errored',
+    completed:    'Hunt complete',
+    paused:       'Hunt paused',
+    cancelled:    'Hunt stopped',
+    errored:      'Hunt errored',
+    'cap-stopped': 'Hunt auto-stopped at cost cap',
   };
   const title = titleByStatus[status] || 'Hunt finished';
   const stats = [];
@@ -6409,12 +6692,32 @@ function renderCloserCard(backend) {
   stats.push(`<span class="closer-stat"><span class="closer-stat-value">${formatElapsed(dur)}</span> elapsed</span>`);
   if (st.cost != null)   stats.push(`<span class="closer-stat"><span class="closer-stat-value">$${st.cost.toFixed(2)}</span> cost</span>`);
 
+  // Step 2.3 — when the run auto-stopped at the soft cap, the closer
+  // needs to explain it in dollars and offer a one-tap "raise cap and
+  // resume". The resume button reuses the existing /api/runs/:id/resume
+  // path; we don't auto-raise the cap server-side because the new value
+  // is the user's call — instead we drop into the same prompt the cap
+  // vital uses, which the user can confirm or amend before launch.
+  const capStoppedExplain = (status === 'cap-stopped')
+    ? (() => {
+        const cap   = Number(st.completionPayload?.costCapUsd ?? st.costCapUsd);
+        const spent = Number(st.completionPayload?.totalSpentUsd ?? st.cost);
+        const capPart   = Number.isFinite(cap)   ? `$${cap.toFixed(2)}`   : 'the configured cap';
+        const spentPart = Number.isFinite(spent) ? ` after spending $${spent.toFixed(2)}` : '';
+        return `<div class="closer-explain">Auto-stopped at ${capPart}${spentPart}. Saved findings are intact — raise the cap and resume to continue, or start a fresh hunt.</div>`;
+      })()
+    : '';
+
   els.closer.innerHTML = `
     <div class="closer-title" data-status="${status}">${escapeHtml(title)}</div>
     <div class="closer-stats">${stats.join('')}</div>
+    ${capStoppedExplain}
     <div class="closer-actions">
       ${status === 'paused'
         ? `<button type="button" class="cta closer-resume">resume</button>`
+        : ''}
+      ${status === 'cap-stopped'
+        ? `<button type="button" class="cta closer-resume-raise">raise cap & resume</button>`
         : ''}
       ${status === 'completed'
         ? `<button type="button" class="ghost closer-shortlist">view shortlist</button>
@@ -6445,6 +6748,37 @@ function renderCloserCard(backend) {
       label: 'Resume',
       method: 'POST',
       path: `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
+    });
+  });
+  els.closer.querySelector('.closer-resume-raise')?.addEventListener('click', async () => {
+    // Cap-stopped runs can be resumed via the same endpoint as paused
+    // runs — the orchestrator's checkpoints (state.json, candidates.ndjson,
+    // scouts/*.json) are intact at SIGTERM time. We prompt for a new cap
+    // first so the resume doesn't immediately re-trigger the same auto-stop.
+    if (!st.runId) return;
+    const cur = Number(st.completionPayload?.costCapUsd ?? st.costCapUsd ?? 0);
+    const suggested = cur > 0 ? (cur * 1.5).toFixed(2) : '';
+    const raw = window.prompt(
+      'New soft cap ($) for the resumed hunt. Leave blank for no soft cap.',
+      suggested,
+    );
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    let next = null;
+    if (trimmed !== '') {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return;
+      next = n;
+    }
+    // The resume endpoint clones the prior run's config; pass the new
+    // costCapUsd via a body param so the server propagates it into the
+    // resumed run's startRun() call. The cost-cap PATCH endpoint also
+    // exists for a running hunt — this is the start-time variant.
+    await callRunApi(backend, {
+      label: 'Resume',
+      method: 'POST',
+      path: `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
+      body: { costCapUsd: next },
     });
   });
 }
@@ -6526,6 +6860,7 @@ function connectStream() {
       startedAt: data.startedAt,
       status: data.status || 'running',
       mode: 'live',
+      costCapUsd: data.costCapUsd ?? null,
     });
   });
   sse.addEventListener('log', (e) => {
@@ -6680,6 +7015,11 @@ function handleStreamEvent(backend, ev) {
     runPanelEls[backend].pause.hidden = true;
     runPanelEls[backend].cancel.hidden = true;
     runPanelEls[backend].resume.hidden = false;
+    // Status change is noteworthy when the panel is collapsed.
+    if (st.noteworthyLastStatus !== 'paused') {
+      st.noteworthyLastStatus = 'paused';
+      bumpNoteworthy(backend, 1);
+    }
   } else if (ev.type === 'notice' && ev.payload?.signal === 'synth_start') {
     // Synthesis pass picked up — flip the panel's phase slot so the meta
     // line shows the synth model instead of the scouts model. This is
@@ -6702,7 +7042,15 @@ function handleStreamEvent(backend, ev) {
     // row needs the filter applied immediately or it'll briefly show even
     // when filtered out.
     applyScoutFilterToLog(backend);
+    // Step 2.3 — silence is officially over. Drop the quiet-detector notice
+    // (auto-clear lean from the brief — signal arriving solves the problem
+    // the notice was explaining).
+    clearQuietNotice(backend);
   }
+  // Step 2.3 — bookkeep noteworthy events for the collapsed-bar chip.
+  // captureNoteworthyFromEvent compares against the previous-seen snapshot
+  // and only bumps the chip when the panel is collapsed.
+  captureNoteworthyFromEvent(backend);
   // Watermark advances per accepted event, regardless of how the row
   // landed in the DOM (folded/clustered/merged). This is what the
   // reconcile poller compares against the server's buffered count.
@@ -6753,9 +7101,34 @@ function handleStreamDone(data) {
     status === 'completed' ? 'Hunt complete'
       : status === 'paused' ? 'Hunt paused'
       : status === 'cancelled' ? 'Hunt stopped'
+      : status === 'cap-stopped' ? 'Hunt auto-stopped at cap'
       : 'Hunt errored',
     { state: status === 'completed' ? 'signal' : status === 'paused' ? 'ink' : 'alarm' }
   );
+  // Step 2.3 — surface status changes on the collapsed-bar chip. Any of
+  // completed/paused/errored/cancelled/cap-stopped is worth a "new" bump
+  // for a user who collapsed the panel and walked away.
+  if (status !== st.noteworthyLastStatus) {
+    st.noteworthyLastStatus = status;
+    bumpNoteworthy(backend, 1);
+  }
+  // Stash the cap stop payload so the closer card can quote the cap value
+  // even on cold reload (handleStreamDone runs before any reconcile pull).
+  if (status === 'cap-stopped') {
+    st.completionPayload = {
+      ...(st.completionPayload || {}),
+      code: data.code,
+      signal: data.signal,
+      durationMs: data.durationMs,
+      costCapUsd: data.costCapUsd ?? st.costCapUsd ?? null,
+      totalSpentUsd: data.totalSpentUsd ?? null,
+    };
+    // Mirror the soft-cap value back onto the panel state when the server
+    // hands it back through `done` — covers the rare case where the cap was
+    // edited via the PATCH endpoint and we missed the reconcile pull before
+    // the run exited.
+    if (data.costCapUsd != null) st.costCapUsd = data.costCapUsd;
+  }
   renderPhaseSummary(backend);
   renderStatusRow(backend);
   renderCloserCard(backend);
@@ -6826,6 +7199,7 @@ function reconcileRunPanel(backend, run) {
       startedAt: run.startedAt,
       status: run.status || 'running',
       mode: 'live',
+      costCapUsd: run.costCapUsd ?? null,
     });
     st = runPanelState[backend];
     for (const ev of serverEvents) handleStreamEvent(backend, ev);
@@ -6842,6 +7216,13 @@ function reconcileRunPanel(backend, run) {
   // `total_spent_usd` is the *authoritative* total — the stream-driven
   // st.cost can briefly lag while the next `result` event is buffered.
   if (run.budget) st.budget = run.budget;
+  // Step 2.3 — soft cap mirror. Keep client-side st.costCapUsd in lockstep
+  // with the server (covers reconnects, mid-run cap edits via the PATCH
+  // endpoint, and any place we cold-hydrate the panel from /api/runs/current
+  // rather than the SSE start frame).
+  if (Object.prototype.hasOwnProperty.call(run, 'costCapUsd')) {
+    st.costCapUsd = run.costCapUsd ?? null;
+  }
   if (run.status && run.status !== st.status && st.mode === 'live') {
     st.status = run.status;
   }
