@@ -177,12 +177,44 @@
           <span class="run-panel-noteworthy-count">0</span>
           <span class="run-panel-noteworthy-label">new</span>
         </button>
+        <!--
+          Step 3.3 — "pin here" toolbar button. Pins the top-most visible
+          log row as the session pin, giving users scrolled mid-log a way
+          to mark "since here" without hunting for a timestamp. Hidden
+          while no live/historical row is mounted.
+        -->
+        <button class="ghost run-panel-pin-here" type="button"
+          hidden title="Pin the top-most visible log row — set 'since this point'">
+          <span class="pin-here-glyph" aria-hidden="true">📍</span>
+          <span class="pin-here-label">pin here</span>
+        </button>
         <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
         <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
         <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
         <button class="cta run-panel-resume" type="button" hidden title="Resume this paused run">resume</button>
       </div>
       <div class="run-panel-ribbon" role="list" aria-label="Run phases"></div>
+      <!--
+        Timeline scrubber (Session 4 / Step 3.3). A thin time track fused
+        with the phase ribbon: the ribbon is the phase view of time, this
+        is the moment view. Drag the thumb (or click anywhere on the
+        track) to jump the log to a wall-clock moment. Phase boundaries
+        appear as small ticks; the session pin (if set) appears as a
+        small notch. Hidden until the run is mature (≥ 60s elapsed) so
+        short hunts don't carry empty chrome.
+      -->
+      <div class="run-panel-scrubber" hidden role="region" aria-label="Timeline scrubber">
+        <div class="scrubber-track" role="slider"
+          tabindex="0"
+          aria-label="Timeline scrubber — drag to jump the log"
+          aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+          aria-valuetext="0%">
+          <div class="scrubber-phase-ticks" aria-hidden="true"></div>
+          <div class="scrubber-pin-marker" hidden aria-hidden="true" title="Session pin"></div>
+          <div class="scrubber-thumb" aria-hidden="true"></div>
+          <div class="scrubber-tooltip" hidden role="tooltip"></div>
+        </div>
+      </div>
       <div class="run-panel-status">
         <span class="run-panel-heartbeat" data-state="idle" title="Last update"></span>
         <span class="run-panel-status-text"></span>
@@ -248,6 +280,24 @@
         <button type="button" class="run-panel-filter-clear" aria-label="Clear scout filter" title="Show all log events">clear</button>
       </div>
       <!--
+        Session pin bar (Session 4 / Step 3.3). Surfaces above the log
+        whenever a "since-this-point" pin is set — either by clicking a
+        row's time-gutter timestamp or by hitting "pin here" in the
+        panel-bar. Carries the pin's wall-clock label, a "since pin"
+        filter toggle (hide rows older than the pin), and a clear button.
+        Hidden when no pin is set. One pin per session — the brief locks
+        this as the "I stepped away, what's new since?" workflow.
+      -->
+      <div class="run-panel-pin-bar" role="status" aria-live="polite" hidden>
+        <span class="run-panel-pin-bar-glyph" aria-hidden="true">📌</span>
+        <span class="run-panel-pin-bar-label">pinned at</span>
+        <span class="run-panel-pin-bar-time"></span>
+        <button type="button" class="run-panel-pin-bar-toggle" aria-pressed="false"
+          title="Filter the log to events since the pin">since pin</button>
+        <button type="button" class="run-panel-pin-bar-clear"
+          aria-label="Clear session pin" title="Clear the session pin">clear</button>
+      </div>
+      <!--
         Wrapper holds the scrollable log + the floating scroll-rejoin chip
         (Session 2 feature 12). The chip sits inside the wrapper so it
         scrolls *with* the panel chrome, not the log content.
@@ -310,12 +360,29 @@
           <span class="run-panel-noteworthy-count">0</span>
           <span class="run-panel-noteworthy-label">new</span>
         </button>
+        <button class="ghost run-panel-pin-here" type="button"
+          hidden title="Pin the top-most visible log row — set 'since this point'">
+          <span class="pin-here-glyph" aria-hidden="true">📍</span>
+          <span class="pin-here-label">pin here</span>
+        </button>
         <button class="ghost run-panel-toggle" type="button" title="Collapse panel">collapse</button>
         <button class="ghost run-panel-pause" type="button" title="Pause — survives a tool restart">pause</button>
         <button class="ghost danger run-panel-cancel" type="button" title="Stop the hunt">stop</button>
         <button class="cta run-panel-resume" type="button" hidden title="Resume this paused run">resume</button>
       </div>
       <div class="run-panel-ribbon" role="list" aria-label="Run phases"></div>
+      <div class="run-panel-scrubber" hidden role="region" aria-label="Timeline scrubber">
+        <div class="scrubber-track" role="slider"
+          tabindex="0"
+          aria-label="Timeline scrubber — drag to jump the log"
+          aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+          aria-valuetext="0%">
+          <div class="scrubber-phase-ticks" aria-hidden="true"></div>
+          <div class="scrubber-pin-marker" hidden aria-hidden="true" title="Session pin"></div>
+          <div class="scrubber-thumb" aria-hidden="true"></div>
+          <div class="scrubber-tooltip" hidden role="tooltip"></div>
+        </div>
+      </div>
       <div class="run-panel-status">
         <span class="run-panel-heartbeat" data-state="idle" title="Last update"></span>
         <span class="run-panel-status-text"></span>
@@ -347,6 +414,15 @@
         <span class="run-panel-filter-label">filtering:</span>
         <span class="run-panel-filter-name"></span>
         <button type="button" class="run-panel-filter-clear" aria-label="Clear scout filter" title="Show all log events">clear</button>
+      </div>
+      <div class="run-panel-pin-bar" role="status" aria-live="polite" hidden>
+        <span class="run-panel-pin-bar-glyph" aria-hidden="true">📌</span>
+        <span class="run-panel-pin-bar-label">pinned at</span>
+        <span class="run-panel-pin-bar-time"></span>
+        <button type="button" class="run-panel-pin-bar-toggle" aria-pressed="false"
+          title="Filter the log to events since the pin">since pin</button>
+        <button type="button" class="run-panel-pin-bar-clear"
+          aria-label="Clear session pin" title="Clear the session pin">clear</button>
       </div>
       <div class="run-log-wrap">
         <div class="run-log" data-layer="balance" data-density="comfortable" tabindex="0"></div>

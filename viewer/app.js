@@ -486,6 +486,11 @@ async function loadHistoricalPanelIfApplicable(ts, run) {
   renderPhaseRibbon(backend);
   renderPhaseSummary(backend);
   renderStatusRow(backend);
+  // Step 3.3 — paint the scrubber once on historical mount. The run is
+  // already complete by definition; the heartbeat tick won't kick in
+  // (mode !== 'live'), so this is the one shot the scrubber gets to
+  // render its phase ticks for historical playback.
+  renderTimelineScrubber(backend);
   // Closer card on first historical view — it acts as the live→historical
   // handoff. Hidden once dismissed.
   if (status === 'paused' && !st.closerDismissed) {
@@ -2395,6 +2400,18 @@ const runPanelEls = (() => {
       // Session 4 / Step 2.3 — noteworthy-when-collapsed chip
       noteworthy:        el.querySelector('.run-panel-noteworthy'),
       noteworthyCountEl: el.querySelector('.run-panel-noteworthy-count'),
+      // Session 4 / Step 3.3 — timeline scrubber + session pin
+      scrubber:           el.querySelector('.run-panel-scrubber'),
+      scrubberTrack:      el.querySelector('.scrubber-track'),
+      scrubberPhaseTicks: el.querySelector('.scrubber-phase-ticks'),
+      scrubberThumb:      el.querySelector('.scrubber-thumb'),
+      scrubberPin:        el.querySelector('.scrubber-pin-marker'),
+      scrubberTooltip:    el.querySelector('.scrubber-tooltip'),
+      pinHere:            el.querySelector('.run-panel-pin-here'),
+      pinBar:             el.querySelector('.run-panel-pin-bar'),
+      pinBarTime:         el.querySelector('.run-panel-pin-bar-time'),
+      pinBarToggle:       el.querySelector('.run-panel-pin-bar-toggle'),
+      pinBarClear:        el.querySelector('.run-panel-pin-bar-clear'),
     };
   }
   return out;
@@ -2553,6 +2570,26 @@ function emptyPanelState() {
     // the section rather than dead-ending the card.
     closerInsights: null,
     closerInsightsState: 'idle',
+    // ─── Session 4 / Step 3.3 — log time-travel ──────────────────────
+    //
+    // Session pin: a single "since-this-point" mark per panel. The brief
+    // locks the workflow as "I stepped away, what's new since?" — one
+    // pin, not many. pinTs is the wall-clock ms; pinRowEl is the row
+    // currently marked with the gutter glyph (kept so we can clear the
+    // glyph when the pin moves or clears). pinFilterActive flips the
+    // "since pin" toggle in the pin bar — when on, rows older than the
+    // pin get .log-row-before-pin and CSS hides them.
+    pinTs: null,
+    pinRowEl: null,
+    pinFilterActive: false,
+    // Scrubber UI state. lastEventTsMs is the most-recent appended-event
+    // wall-clock; the scrubber's right edge maps to this for a completed
+    // run, or to Date.now() while running. scrubberArmed flips true the
+    // first time elapsed crosses 60s so the track unhides; once armed,
+    // it stays armed for the panel session — short hunts that briefly
+    // crossed the threshold keep the track visible afterwards.
+    lastEventTsMs: 0,
+    scrubberArmed: false,
   };
 }
 
@@ -3617,6 +3654,34 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
     els.filterClear.addEventListener('click', () => setScoutFilter(backend, null));
   }
 
+  // ── timeline scrubber + session pin (Step 3.3) ──
+  setupScrubberHandlers(backend);
+  if (els.pinHere) {
+    els.pinHere.addEventListener('click', () => pinTopVisible(backend));
+  }
+  if (els.pinBarToggle) {
+    els.pinBarToggle.addEventListener('click', () => togglePinFilter(backend));
+  }
+  if (els.pinBarClear) {
+    els.pinBarClear.addEventListener('click', () => clearPin(backend));
+  }
+  // Time-gutter click → toggle the session pin. Event-delegated so the
+  // handler survives the constant churn of new rows. Cluster summaries,
+  // scout summaries, and transient summaries all carry a .log-time child
+  // — any log-row gutter is a pin target. Capture phase + stopPropagation
+  // so the gutter click pins without also triggering the summary row's
+  // expand/collapse listener.
+  if (els.log) {
+    els.log.addEventListener('click', (e) => {
+      const time = e.target.closest('.log-time');
+      if (!time) return;
+      const row = time.closest('.log-row');
+      if (!row) return;
+      e.stopPropagation();
+      togglePin(backend, row);
+    }, true);
+  }
+
   // ── scroll-rejoin chip (Session 2 feature 12) ──
   // The log is auto-scroll-pinned only when the user is at the bottom;
   // when they scroll up, auto-scroll pauses (Session 1 behavior). The
@@ -3851,6 +3916,11 @@ function eventTimestampMs(ev) {
 function formatStampHHMM(ms) {
   try {
     return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  } catch { return ''; }
+}
+function formatStampHHMMSS(ms) {
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   } catch { return ''; }
 }
 
@@ -4141,6 +4211,10 @@ function buildLogRow(backend, ev, opts = {}) {
   const time = document.createElement('span');
   time.className = 'log-time';
   if (showStamp) time.textContent = formatStampHHMM(tsMs);
+  // Step 3.3 — every time gutter is a pin target, even when its stamp is
+  // hidden by the 30s-bucket gate. The exact HH:MM:SS rides in the title
+  // so hover reveals what clicking will pin to.
+  time.title = `${formatStampHHMMSS(tsMs)} — click to pin "since here"`;
   row.appendChild(time);
 
   const stripe = document.createElement('span');
@@ -4221,6 +4295,7 @@ function buildClusterSummaryRow(backend, cluster) {
   summary.dataset.showIn = clusterSummaryLayer();
   summary.dataset.clusterId = cluster.clusterId;
   summary.dataset.expanded = 'false';
+  summary.dataset.ts = String(cluster.firstTs);
 
   // Time gutter for the summary uses the cluster's first timestamp.
   const lst = logRenderState[backend];
@@ -4231,6 +4306,7 @@ function buildClusterSummaryRow(backend, cluster) {
   const time = document.createElement('span');
   time.className = 'log-time';
   if (showStamp) time.textContent = formatStampHHMM(cluster.firstTs);
+  time.title = `${formatStampHHMMSS(cluster.firstTs)} — click to pin "since here"`;
   summary.appendChild(time);
 
   const stripe = document.createElement('span');
@@ -4297,6 +4373,7 @@ function buildTransientSummaryRow(backend, cluster) {
   summary.dataset.showIn = 'balance full';
   summary.dataset.clusterId = cluster.clusterId;
   summary.dataset.expanded = 'false';
+  summary.dataset.ts = String(cluster.firstTs);
 
   const lst = logRenderState[backend];
   const bucket = thirtySBucket(cluster.firstTs);
@@ -4306,6 +4383,7 @@ function buildTransientSummaryRow(backend, cluster) {
   const time = document.createElement('span');
   time.className = 'log-time';
   if (showStamp) time.textContent = formatStampHHMM(cluster.firstTs);
+  time.title = `${formatStampHHMMSS(cluster.firstTs)} — click to pin "since here"`;
   summary.appendChild(time);
 
   const stripe = document.createElement('span');
@@ -4474,6 +4552,7 @@ function buildScoutSummaryRow(backend, ev, entry) {
   const time = document.createElement('span');
   time.className = 'log-time';
   if (showStamp) time.textContent = formatStampHHMM(tsMs);
+  time.title = `${formatStampHHMMSS(tsMs)} — click to pin "since here"`;
   row.appendChild(time);
 
   const stripe = document.createElement('span');
@@ -4595,6 +4674,14 @@ function appendEvent(backend, ev) {
   const lst = logRenderState[backend];
   const log = els.log;
   const tsMs = eventTimestampMs(ev);
+
+  // Step 3.3 — bookkeep the most-recent event ts so the scrubber's right
+  // edge has a real anchor (otherwise it would map every historical run
+  // to Date.now()). Live runs read max(lastEventTsMs, Date.now()).
+  const st = runPanelState[backend];
+  if (st && Number.isFinite(tsMs) && tsMs > (st.lastEventTsMs || 0)) {
+    st.lastEventTsMs = tsMs;
+  }
 
   // Scroll bookkeeping — capture *before* mutation. The chip uses
   // "scrolled away" to decide whether to bump the new-line count.
@@ -4848,6 +4935,24 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   // brand-new run starts with a clean slate; any leftover count from a
   // previous run would otherwise look like fresh activity.
   if (els.noteworthy) els.noteworthy.hidden = true;
+  // Step 3.3 — reset the scrubber + pin chrome on every fresh mount.
+  // Carrying a stale pin or "armed" scrubber across runs would visually
+  // claim chrome that no longer fits the current run.
+  if (els.scrubber) els.scrubber.hidden = true;
+  if (els.scrubberPhaseTicks) els.scrubberPhaseTicks.innerHTML = '';
+  if (els.scrubberThumb) els.scrubberThumb.style.left = '0%';
+  if (els.scrubberPin) els.scrubberPin.hidden = true;
+  if (els.scrubberTooltip) els.scrubberTooltip.hidden = true;
+  if (els.pinBar) els.pinBar.hidden = true;
+  if (els.pinBarToggle) {
+    els.pinBarToggle.setAttribute('aria-pressed', 'false');
+    els.pinBarToggle.textContent = 'since pin';
+  }
+  if (els.log) delete els.log.dataset.pinFilter;
+  // pin-here is useful in every mode (live, paused, historical) — any
+  // time there's a log to pin into. We mount it as visible and rely on
+  // the no-op when no rows exist yet.
+  if (els.pinHere) els.pinHere.hidden = false;
   // Apply persisted roster/rail collapse choice (per-backend) before any
   // first render so the strip doesn't flash open on a fresh hunt.
   st.rosterCollapsed = readSavedRosterCollapsed(backend);
@@ -6085,6 +6190,361 @@ function renderPhaseRibbon(backend) {
   els.ribbon.hidden = false;
 }
 
+// ─── Step 3.3 — Timeline scrubber + session pin ───────────────────────
+//
+// Two log-navigation surfaces. The scrubber is a thin time track fused
+// with the phase ribbon — the ribbon answers "which named phase are we
+// in?", the scrubber answers "what does the moment-by-moment shape of
+// the run look like?". Drag/click on the track scrolls the log to the
+// row closest to that wall-clock time. Phase boundaries appear as small
+// vertical ticks; the session pin (if set) appears as a small notch.
+// The track stays hidden until the run is mature (elapsed ≥ 60s) so
+// short hunts don't carry empty chrome.
+//
+// The session pin is a single "since-this-point" mark per panel. Lock
+// from Step 3.1: one pin, not many. Click the time-gutter timestamp of
+// any row to set/clear the pin; or hit "pin here" in the panel-bar to
+// pin the top-most visible row. The pin bar surfaces a "since pin"
+// toggle that filters the log to rows newer than the pin — the "I
+// stepped away, what's new since?" workflow.
+
+const SCRUBBER_ARM_MS = 60 * 1000;
+
+function scrubberRange(st) {
+  if (!st || !st.startedAt) return null;
+  const start = Date.parse(st.startedAt);
+  if (!Number.isFinite(start)) return null;
+  const live = (st.status === 'running' || st.status === 'paused');
+  const last = Math.max(st.lastEventTsMs || 0, live ? Date.now() : 0);
+  const end = Math.max(start + 1, last || (start + 1));
+  return { start, end };
+}
+
+function shouldArmScrubber(st) {
+  const range = scrubberRange(st);
+  if (!range) return false;
+  return (range.end - range.start) >= SCRUBBER_ARM_MS;
+}
+
+function renderTimelineScrubber(backend) {
+  const els = runPanelEls[backend];
+  const st = runPanelState[backend];
+  if (!els || !els.scrubber || !st) return;
+  // Hide entirely for idle panels or historical runs that never produced
+  // an end timestamp. The phase ribbon is still meaningful on its own.
+  if (!st.runId || !st.startedAt) {
+    els.scrubber.hidden = true;
+    return;
+  }
+  // Once armed (elapsed crossed 60s) stay armed for the panel session.
+  if (!st.scrubberArmed && shouldArmScrubber(st)) st.scrubberArmed = true;
+  if (!st.scrubberArmed) {
+    els.scrubber.hidden = true;
+    return;
+  }
+  els.scrubber.hidden = false;
+
+  const range = scrubberRange(st);
+  if (!range) return;
+  const { start, end } = range;
+  const span = Math.max(1, end - start);
+
+  // Phase ticks — small vertical marks at each phase-start boundary.
+  if (els.scrubberPhaseTicks) {
+    const order = phaseOrderForState(st);
+    const ticks = [];
+    for (const phase of order) {
+      const tsIso = (st.phaseHistory || []).find((e) => e.phase === phase && e.status === 'started')?.ts;
+      if (!tsIso) continue;
+      const t = Date.parse(tsIso);
+      if (!Number.isFinite(t) || t < start || t > end) continue;
+      const pct = ((t - start) / span) * 100;
+      const label = `${prettyPhaseName(phase)} · ${formatStampHHMMSS(t)}`;
+      ticks.push(
+        `<span class="scrubber-phase-tick" style="left:${pct.toFixed(3)}%" data-phase="${escapeHtml(phase)}" title="${escapeHtml(label)}"></span>`
+      );
+    }
+    els.scrubberPhaseTicks.innerHTML = ticks.join('');
+  }
+
+  // Pin marker — visible only when a pin is set within the current range.
+  if (els.scrubberPin) {
+    if (st.pinTs != null && st.pinTs >= start && st.pinTs <= end) {
+      const pct = ((st.pinTs - start) / span) * 100;
+      els.scrubberPin.style.left = `${pct.toFixed(3)}%`;
+      els.scrubberPin.hidden = false;
+      els.scrubberPin.title = `Pinned at ${formatStampHHMMSS(st.pinTs)}`;
+    } else {
+      els.scrubberPin.hidden = true;
+    }
+  }
+
+  // Thumb position: derived from the topmost visible row's timestamp.
+  // Falls back to the right edge (live tail) when no row is in view yet.
+  if (els.scrubberThumb && els.scrubberTrack) {
+    let thumbTs = end;
+    const topRow = topmostVisibleLogRow(backend);
+    const rowTs = topRow ? Number(topRow.dataset.ts) : NaN;
+    if (Number.isFinite(rowTs)) thumbTs = Math.max(start, Math.min(end, rowTs));
+    const pct = ((thumbTs - start) / span) * 100;
+    els.scrubberThumb.style.left = `${pct.toFixed(3)}%`;
+    els.scrubberTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
+    els.scrubberTrack.setAttribute('aria-valuetext',
+      `${formatStampHHMMSS(thumbTs)} (${Math.round(pct)}%)`);
+  }
+}
+
+// Topmost row currently inside the log's viewport. Used to keep the
+// scrubber thumb honest as the user free-scrolls the log — the log is
+// the source of truth for "where am I?", the scrubber visualises it.
+function topmostVisibleLogRow(backend) {
+  const els = runPanelEls[backend];
+  if (!els?.log) return null;
+  const log = els.log;
+  const logTop = log.getBoundingClientRect().top;
+  const rows = log.querySelectorAll('.log-row');
+  let best = null;
+  for (const row of rows) {
+    if (getComputedStyle(row).display === 'none') continue;
+    const r = row.getBoundingClientRect();
+    if (r.bottom >= logTop - 1) { best = row; break; }
+  }
+  return best;
+}
+
+// Convert an x position inside the track into a wall-clock ms.
+function scrubberPxToTs(backend, clientX) {
+  const els = runPanelEls[backend];
+  const st = runPanelState[backend];
+  const range = scrubberRange(st);
+  if (!els?.scrubberTrack || !range) return null;
+  const rect = els.scrubberTrack.getBoundingClientRect();
+  if (rect.width <= 0) return null;
+  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  return Math.round(range.start + frac * (range.end - range.start));
+}
+
+// Scroll the log so the first row at-or-after `ts` is roughly centered.
+// Returns the row we settled on (or null when no rows match the range).
+function jumpLogToTime(backend, ts) {
+  const els = runPanelEls[backend];
+  if (!els?.log || !Number.isFinite(ts)) return null;
+  const rows = els.log.querySelectorAll('.log-row');
+  let target = null;
+  let lastBefore = null;
+  for (const row of rows) {
+    if (getComputedStyle(row).display === 'none') continue;
+    const rowTs = Number(row.dataset.ts);
+    if (!Number.isFinite(rowTs)) continue;
+    if (rowTs >= ts) { target = row; break; }
+    lastBefore = row;
+  }
+  // If the time is past every row (run hasn't reached there yet for live)
+  // settle on the last visible row so the thumb still moves and the user
+  // sees the tail rather than scrolling to "nowhere".
+  if (!target) target = lastBefore;
+  if (!target) return null;
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  // Flash the destination row briefly so the eye lands.
+  target.classList.add('scrubber-jump-target');
+  setTimeout(() => target.classList.remove('scrubber-jump-target'), 1400);
+  return target;
+}
+
+function updateScrubberTooltip(backend, clientX, hidden = false) {
+  const els = runPanelEls[backend];
+  if (!els?.scrubberTooltip || !els?.scrubberTrack) return;
+  if (hidden) { els.scrubberTooltip.hidden = true; return; }
+  const ts = scrubberPxToTs(backend, clientX);
+  if (ts == null) { els.scrubberTooltip.hidden = true; return; }
+  const rect = els.scrubberTrack.getBoundingClientRect();
+  const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+  els.scrubberTooltip.hidden = false;
+  els.scrubberTooltip.style.left = `${pct.toFixed(3)}%`;
+  els.scrubberTooltip.textContent = formatStampHHMMSS(ts);
+}
+
+function setupScrubberHandlers(backend) {
+  const els = runPanelEls[backend];
+  if (!els?.scrubberTrack) return;
+  const track = els.scrubberTrack;
+  let dragging = false;
+
+  const handleAt = (clientX) => {
+    const ts = scrubberPxToTs(backend, clientX);
+    if (ts == null) return;
+    jumpLogToTime(backend, ts);
+    // Manually nudge the thumb to the requested position so the user
+    // sees instant feedback even before scroll lands and the heartbeat
+    // tick re-renders.
+    if (els.scrubberThumb) {
+      const rect = track.getBoundingClientRect();
+      const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+      els.scrubberThumb.style.left = `${pct.toFixed(3)}%`;
+    }
+    updateScrubberTooltip(backend, clientX);
+  };
+
+  track.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    track.classList.add('scrubber-dragging');
+    handleAt(e.clientX);
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    handleAt(e.clientX);
+  });
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    track.classList.remove('scrubber-dragging');
+    updateScrubberTooltip(backend, 0, true);
+  });
+  track.addEventListener('mousemove', (e) => {
+    if (dragging) return;
+    updateScrubberTooltip(backend, e.clientX);
+  });
+  track.addEventListener('mouseleave', () => {
+    if (dragging) return;
+    updateScrubberTooltip(backend, 0, true);
+  });
+
+  // Keyboard nudges — arrow keys step the thumb in 2%/5% increments so
+  // the scrubber stays operable when the panel has focus but mouse is
+  // not the active modality.
+  track.addEventListener('keydown', (e) => {
+    const st = runPanelState[backend];
+    const range = scrubberRange(st);
+    if (!range) return;
+    const span = range.end - range.start;
+    const cur = Number(track.getAttribute('aria-valuenow')) || 0;
+    let next = cur;
+    if (e.key === 'ArrowLeft')        next = Math.max(0, cur - (e.shiftKey ? 10 : 2));
+    else if (e.key === 'ArrowRight')  next = Math.min(100, cur + (e.shiftKey ? 10 : 2));
+    else if (e.key === 'Home')        next = 0;
+    else if (e.key === 'End')         next = 100;
+    else return;
+    e.preventDefault();
+    const ts = range.start + (next / 100) * span;
+    jumpLogToTime(backend, ts);
+  });
+}
+
+// ── Session pin: a single "since-this-point" mark per panel session ──
+
+function togglePin(backend, row) {
+  if (!row) return;
+  const st = runPanelState[backend];
+  if (!st) return;
+  const ts = Number(row.dataset.ts);
+  if (!Number.isFinite(ts)) return;
+  // Click the already-pinned row's time gutter again → clear the pin.
+  if (st.pinRowEl === row) {
+    clearPin(backend);
+    return;
+  }
+  setPin(backend, ts, row);
+}
+
+function setPin(backend, ts, rowEl) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els) return;
+  if (st.pinRowEl) st.pinRowEl.classList.remove('log-row-pinned');
+  st.pinTs = Number.isFinite(ts) ? Math.round(ts) : null;
+  st.pinRowEl = rowEl || null;
+  if (rowEl) rowEl.classList.add('log-row-pinned');
+  applyPinFilterToLog(backend);
+  renderPinBar(backend);
+  renderTimelineScrubber(backend);
+  refreshLogSearchAfterMutation(backend);
+}
+
+function clearPin(backend) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els) return;
+  if (st.pinRowEl) st.pinRowEl.classList.remove('log-row-pinned');
+  st.pinTs = null;
+  st.pinRowEl = null;
+  st.pinFilterActive = false;
+  applyPinFilterToLog(backend);
+  renderPinBar(backend);
+  renderTimelineScrubber(backend);
+  refreshLogSearchAfterMutation(backend);
+}
+
+// Apply / remove the "before pin" class on every row in the log. The
+// CSS rule for [data-pin-filter="on"] hides rows carrying the class.
+// Called on pin change AND on the scout filter recompute so the two
+// filters compose cleanly.
+function applyPinFilterToLog(backend) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els?.log) return;
+  const pinTs = st.pinTs;
+  if (els.log) {
+    if (st.pinFilterActive && pinTs != null) {
+      els.log.dataset.pinFilter = 'on';
+    } else {
+      delete els.log.dataset.pinFilter;
+    }
+  }
+  if (pinTs == null) {
+    for (const row of els.log.querySelectorAll('.log-row.before-pin')) {
+      row.classList.remove('before-pin');
+    }
+    return;
+  }
+  for (const row of els.log.querySelectorAll('.log-row')) {
+    const ts = Number(row.dataset.ts);
+    if (Number.isFinite(ts) && ts < pinTs) row.classList.add('before-pin');
+    else row.classList.remove('before-pin');
+  }
+}
+
+function renderPinBar(backend) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els?.pinBar) return;
+  if (st.pinTs == null) {
+    els.pinBar.hidden = true;
+    if (els.pinBarToggle) {
+      els.pinBarToggle.setAttribute('aria-pressed', 'false');
+      els.pinBarToggle.textContent = 'since pin';
+    }
+    return;
+  }
+  els.pinBar.hidden = false;
+  if (els.pinBarTime) els.pinBarTime.textContent = formatStampHHMMSS(st.pinTs);
+  if (els.pinBarToggle) {
+    els.pinBarToggle.setAttribute('aria-pressed', String(!!st.pinFilterActive));
+    els.pinBarToggle.textContent = st.pinFilterActive ? 'show all' : 'since pin';
+  }
+}
+
+function togglePinFilter(backend) {
+  const st = runPanelState[backend];
+  if (!st || st.pinTs == null) return;
+  st.pinFilterActive = !st.pinFilterActive;
+  applyPinFilterToLog(backend);
+  renderPinBar(backend);
+  refreshLogSearchAfterMutation(backend);
+}
+
+// "Pin here" toolbar button — pins the top-most visible log row. Useful
+// when the user has scrolled mid-log and doesn't want to hunt for a
+// stamped timestamp to click. No-op when no rows are visible.
+function pinTopVisible(backend) {
+  const row = topmostVisibleLogRow(backend);
+  if (!row) return;
+  const ts = Number(row.dataset.ts);
+  if (!Number.isFinite(ts)) return;
+  setPin(backend, ts, row);
+}
+
 // Plain-English headline derivation. Keys off run state (phase + scout
 // counter + last event type) — never the latest log line. Updates only on
 // real state changes so the line doesn't flicker per event.
@@ -6413,6 +6873,11 @@ setInterval(() => {
       // tiles already mounted, none of the log body.
       renderScoutRoster(backend);
     }
+    // Step 3.3 — re-paint the scrubber every second so the right edge
+    // keeps up with wall-clock for live runs, the arm-threshold check
+    // flips at 60s, and the thumb tracks the topmost visible row even
+    // when the user is just reading without scrolling.
+    renderTimelineScrubber(backend);
   }
 }, 1000);
 

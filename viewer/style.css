@@ -1300,7 +1300,10 @@ body[data-notepad="off"] #notepad { display: none; }
   .run-panel.collapsed .run-panel-recent,
   .run-panel.collapsed .run-panel-roster,
   .run-panel.collapsed .run-panel-rail,
-  .run-panel.collapsed .run-panel-filter {
+  .run-panel.collapsed .run-panel-filter,
+  .run-panel.collapsed .run-panel-scrubber,
+  .run-panel.collapsed .run-panel-pin-bar,
+  .run-panel.collapsed .run-panel-pin-here {
     display: none;
   }
   /* Stop button stays — a running hunt can still be ended from the
@@ -2075,6 +2078,244 @@ body[data-notepad="off"] #notepad { display: none; }
 @keyframes ribbon-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50%      { opacity: 0.5; transform: scale(0.7); }
+}
+
+/* ─── timeline scrubber (Session 4 / Step 3.3) ─────────────────────
+ *
+ * Fused with the phase ribbon: ribbon = phase view of time, scrubber =
+ * moment view. A thin horizontal track shows the run's wall-clock
+ * duration. Drag the thumb (or click anywhere on the track) to jump the
+ * log to that wall-clock moment. Phase boundaries appear as small
+ * vertical ticks; the session pin (if set) appears as a small notch.
+ * Hidden until the run is mature (≥ 60s elapsed) so short hunts don't
+ * carry empty chrome. Sits flush under the ribbon — no separator border,
+ * the two surfaces share a temporal axis.
+ */
+.run-panel-scrubber {
+  padding: 0 14px 6px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.run-panel-scrubber[hidden] { display: none; }
+
+.scrubber-track {
+  position: relative;
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 5px,
+    var(--panel-2) 5px,
+    var(--panel-2) 9px,
+    transparent 9px,
+    transparent 14px
+  );
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+.scrubber-track:focus-visible {
+  box-shadow: 0 0 0 1px var(--distill-soft);
+}
+.scrubber-track.scrubber-dragging { cursor: grabbing; }
+.scrubber-track:hover { /* hover halo — subtle so it doesn't compete with phase ticks */
+  background: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 5px,
+    rgba(138, 163, 196, 0.18) 5px,
+    rgba(138, 163, 196, 0.18) 9px,
+    transparent 9px,
+    transparent 14px
+  );
+}
+
+.scrubber-phase-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.scrubber-phase-tick {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 1px;
+  background: var(--border-strong);
+  opacity: 0.65;
+  pointer-events: auto;
+}
+.scrubber-phase-tick:hover { opacity: 1; background: var(--distill); }
+
+.scrubber-pin-marker {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 2px;
+  background: var(--borderline);
+  border-radius: 1px;
+  box-shadow: 0 0 0 1px var(--bg);
+  pointer-events: none;
+  transform: translateX(-1px);
+}
+.scrubber-pin-marker[hidden] { display: none; }
+.scrubber-pin-marker::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: -3px;
+  width: 8px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--borderline);
+}
+
+.scrubber-thumb {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 10px;
+  margin-left: -5px;
+  background: var(--text);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--bg), 0 1px 3px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  transition: left 0.12s ease;
+}
+.scrubber-track.scrubber-dragging .scrubber-thumb {
+  transition: none;
+  background: var(--distill);
+}
+
+.scrubber-tooltip {
+  position: absolute;
+  top: -22px;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
+}
+.scrubber-tooltip[hidden] { display: none; }
+
+/* Brief flash on the row the scrubber lands on so the eye catches the
+ * destination. Decays automatically — the JS removes the class after
+ * the animation finishes, no permanent residue. */
+.run-log .log-row.scrubber-jump-target {
+  animation: scrubber-jump-flash 1.4s ease-out;
+}
+@keyframes scrubber-jump-flash {
+  0%   { background: rgba(138, 163, 196, 0.28); }
+  100% { background: transparent; }
+}
+
+/* ─── session pin (Session 4 / Step 3.3) ──────────────────────────
+ *
+ * One pin per panel. Clicking a row's time-gutter timestamp sets the pin;
+ * the pinned row's gutter sprouts a small glyph (the original timestamp
+ * stays — the glyph is an additive ornament). The pin bar surfaces a
+ * "since pin" filter toggle. The "pin here" toolbar button pins the
+ * topmost visible row for users mid-scroll. */
+
+.log-time {
+  /* Click target — the gutter is now interactive. Cursor + a near-transparent
+   * underline on hover communicates the affordance without adding chrome. */
+  cursor: pointer;
+}
+.log-time:hover {
+  color: var(--text);
+  opacity: 1;
+}
+.run-log .log-row.log-row-pinned .log-time {
+  color: var(--borderline);
+  opacity: 1;
+  position: relative;
+  font-weight: 600;
+}
+.run-log .log-row.log-row-pinned .log-time::after {
+  content: '📌';
+  position: absolute;
+  right: -2px;
+  top: -2px;
+  font-size: 8px;
+  line-height: 1;
+}
+.run-log .log-row.log-row-pinned .log-stripe {
+  box-shadow: -1px 0 0 var(--borderline);
+}
+
+/* "Since pin" filter: hide rows older than the pin. Matches the scout
+ * filter's pattern with !important so the layer + scout + pin filters
+ * compose cleanly (any of them can hide a row). */
+.run-log[data-pin-filter="on"] .log-row.before-pin { display: none !important; }
+
+.run-panel-pin-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--muted);
+}
+.run-panel-pin-bar[hidden] { display: none; }
+.run-panel-pin-bar-glyph { font-size: 11px; opacity: 0.9; }
+.run-panel-pin-bar-label {
+  text-transform: uppercase;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.run-panel-pin-bar-time {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+.run-panel-pin-bar-toggle,
+.run-panel-pin-bar-clear {
+  appearance: none;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.run-panel-pin-bar-toggle:hover,
+.run-panel-pin-bar-clear:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.run-panel-pin-bar-toggle[aria-pressed="true"] {
+  background: var(--distill-soft);
+  border-color: var(--distill);
+  color: var(--text);
+}
+
+.run-panel-pin-here {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+.run-panel-pin-here[hidden] { display: none; }
+.run-panel-pin-here .pin-here-glyph { font-size: 11px; }
+.run-panel-pin-here .pin-here-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 /* ─── status row (headline + heartbeat + scouts + vitals) ────────── */
