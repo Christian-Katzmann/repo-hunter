@@ -9,7 +9,7 @@
       "safety": "local_mutation",
       "timeout_seconds": null,
       "when_to_run": "Default first command. Browse past digests, triage gems, see live progress of a running hunt. Listens on PORT env (default 5050); auto-falls-back upward to 5100 if held.",
-      "success_signal": "Server logs 'listening on http://localhost:5050' (or fallback port).",
+      "success_signal": "Server logs 'repo-hunter viewer' with the localhost URL and digest path.",
       "recovery_hint": "If port held, set PORT=5051 etc. or run scripts/desktop-quit.sh to free a stuck appified instance.",
       "spends_money": false
     },
@@ -27,14 +27,14 @@
     },
     {
       "id": "hunt-viewer",
-      "intent": "start a real hunt (canonical, budget-capped)",
-      "command": ["curl", "-X", "POST", "http://localhost:5050/api/runs/new", "-H", "Content-Type: application/json", "-d", "{}"],
+      "intent": "start a real Codex hunt (canonical viewer path)",
+      "command": ["curl", "-X", "POST", "http://localhost:5050/api/runs/new", "-H", "Content-Type: application/json", "-d", "{\"backend\":\"codex\"}"],
       "cwd": ".",
       "safety": "human_approval_required",
       "timeout_seconds": null,
-      "when_to_run": "Daily/nightly use. Spawns claude with --max-budget-usd 10 (viewer/server.mjs:551) AND writes state/in-progress.json so Cmd+Q surfaces the quit dialog. This is the canonical hunt path.",
-      "success_signal": "POST returns 202; live progress panel populates in the viewer.",
-      "recovery_hint": "If 409: a run is already in flight (currentRun guard, server.mjs:531). DELETE /api/runs/current cancels it.",
+      "when_to_run": "Daily/nightly use for Codex. The viewer-spawned backend writes state/in-progress.<backend>.json so Cmd+Q surfaces the quit dialog. Keep the JSON backend explicit (`codex` or `claude`) so the model label is unambiguous. This is the canonical hunt path.",
+      "success_signal": "POST returns 200 with ok:true; live progress panel populates in the viewer.",
+      "recovery_hint": "If 409: that backend already has a run in flight (activeRuns guard in startRun). DELETE /api/runs/current?backend=claude or ?backend=codex cancels a running backend.",
       "spends_money": true,
       "typical_cost_usd": "1-10",
       "typical_duration_minutes": "15-45"
@@ -46,7 +46,7 @@
       "cwd": ".",
       "safety": "human_approval_required",
       "timeout_seconds": null,
-      "when_to_run": "Only when the viewer is unavailable. WARNING: this path does NOT pass --max-budget-usd to claude AND does NOT write state/in-progress.json. Cmd+Q during this run silently kills the orchestrator. Prefer hunt-viewer.",
+      "when_to_run": "Only when the viewer is unavailable. WARNING: this path does NOT pass --max-budget-usd to claude AND does NOT write state/in-progress.<backend>.json. Cmd+Q during this run silently kills the orchestrator. Prefer hunt-viewer.",
       "success_signal": "Claude session opens with caffeinate keeping the Mac awake.",
       "recovery_hint": "If gh auth status fails or claude/sqlite3/gh missing, the script aborts cleanly — install the missing tool.",
       "spends_money": true,
@@ -108,7 +108,7 @@
       "cwd": ".",
       "safety": "local_mutation",
       "timeout_seconds": 60,
-      "when_to_run": "After replacing assets/repo-hunter-icon.svg.",
+      "when_to_run": "After replacing the icon source. Current source is assets/repo-hunter-icon.png; the script also supports assets/repo-hunter-icon.svg.",
       "success_signal": "assets/icons/ contains regenerated PNGs at multiple sizes.",
       "recovery_hint": "Owned by appify; defer to that skill.",
       "spends_money": false
@@ -140,13 +140,13 @@
     {
       "id": "marker-not-orphaned",
       "intent": "smoke probe: no orphan in-progress marker when no run is actually in flight",
-      "command": ["bash", "-c", "set -e; if [ -f state/in-progress.json ]; then port=$(cat \"$HOME/Library/Logs/Repo Hunter/server.port\" 2>/dev/null || echo 5050); status=$(curl -fsS \"http://localhost:$port/api/runs/current\" 2>/dev/null || echo '{\"idle\":true}'); idle=$(echo \"$status\" | grep -o '\"idle\":true' || true); if [ -n \"$idle\" ]; then echo 'state/in-progress.json exists but viewer reports idle — orphan marker' >&2; exit 1; fi; fi"],
+      "command": ["bash", ".adx/probes/marker-not-orphaned.sh"],
       "cwd": ".",
       "safety": "read_only",
       "timeout_seconds": 10,
       "when_to_run": "After a viewer crash or unexpected shutdown. The viewer self-clears on next boot — usually just restart it.",
       "success_signal": "Exit 0, no output.",
-      "recovery_hint": "See .adx/recovery.md → 'Stale state/in-progress.json (orphan marker)'.",
+      "recovery_hint": "See .adx/recovery.md → 'Stale state/in-progress.<backend>.json (orphan marker)'.",
       "spends_money": false
     },
     {

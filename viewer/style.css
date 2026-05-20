@@ -205,6 +205,15 @@ select:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
   border-color: rgba(168, 120, 120, 0.3);
   background: var(--drop-soft);
 }
+.tag.status-untriaged {
+  color: var(--distill);
+  border-color: rgba(138, 163, 196, 0.3);
+  background: var(--distill-soft);
+}
+.tag.seen {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
 
 /* ─── main layout ────────────────────────────────────── */
 
@@ -802,9 +811,42 @@ body[data-notepad="off"] #notepad { display: none; }
 .modal-footer {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
   gap: 8px;
   padding: 14px 20px;
   border-top: 1px solid var(--border);
+}
+.modal-footer .spacer { flex: 1 1 auto; }
+
+/* Inline rejection notice inside a modal footer. Surfaces the server's
+ * real error message ("topic is required", "another hunt is already
+ * running") so the user can fix the form without losing their input. */
+.modal-notice {
+  flex: 1 1 100%;
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border-radius: 4px;
+  background: rgba(228, 90, 90, 0.08);
+  border: 1px solid rgba(228, 90, 90, 0.35);
+  border-left: 3px solid #c46060;
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.5;
+}
+.modal-notice[hidden] { display: none; }
+.modal-notice-title {
+  font-weight: 600;
+  color: #c46060;
+  margin-bottom: 2px;
+}
+.modal-notice-body {
+  color: var(--text);
+}
+.modal-notice-hint {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 /* form fields */
@@ -905,6 +947,57 @@ body[data-notepad="off"] #notepad { display: none; }
   font-size: 12px;
   line-height: 1.45;
 }
+
+/* Per-role model pickers — three small selects on one row beneath the
+ * preset chips. Same density register as the rest of the form. On narrow
+ * viewports they stack so each picker keeps a comfortable hit target.
+ */
+.role-pickers {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 6px;
+}
+@media (max-width: 520px) {
+  .role-pickers { grid-template-columns: 1fr; }
+}
+.role-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.role-picker-label {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.role-picker select {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 7px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+                    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 22px;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.1s;
+}
+.role-picker select:hover { border-color: var(--border-strong); }
+.role-picker select:focus { border-color: var(--borderline); }
+.role-picker select:disabled { opacity: 0.45; cursor: not-allowed; }
+.role-picker select option[disabled] { color: var(--muted); }
 
 /* ─── settings modal ─────────────────────────────────── */
 /*
@@ -1084,9 +1177,9 @@ body[data-notepad="off"] #notepad { display: none; }
    * importantly) without an explicit basis, the wrapper would size to its
    * children — which use flex:1 1 0 (zero basis) — and collapse to a 2px
    * sliver, hiding the log entirely. */
-  flex: 0 0 var(--run-panels-h, 260px);
-  min-height: 120px;
-  max-height: 80vh;
+  flex: 0 0 var(--run-panels-h, 360px);
+  min-height: 160px;
+  max-height: 85vh;
   display: flex;
   flex-direction: column;
   background: var(--panel);
@@ -1095,18 +1188,38 @@ body[data-notepad="off"] #notepad { display: none; }
 }
 .run-panels[hidden] { display: none; }
 
+/* Drag-to-resize grip. The strip is a real visible affordance — a centered
+ * pill so it reads as draggable from a glance, not a 6px invisible hit
+ * target you had to discover by accident. */
 .run-panels-resize {
-  flex: 0 0 6px;
+  flex: 0 0 10px;
   cursor: ns-resize;
-  background: transparent;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
   transition: background 0.12s;
-  /* Sits above border-top of .run-panels so the grab target reaches the
-   * very edge — the user-visible affordance is the cursor change. */
   margin-top: -1px;
+  user-select: none;
 }
-.run-panels-resize:hover,
-.run-panels-resize.is-dragging {
-  background: var(--borderline-soft);
+.run-panels-resize::before {
+  content: "";
+  width: 44px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  transition: background 0.12s, opacity 0.12s, width 0.12s;
+}
+.run-panels-resize:hover {
+  background: var(--panel-2, var(--bg));
+}
+.run-panels-resize:hover::before,
+.run-panels-resize.is-dragging::before {
+  background: var(--keep);
+  opacity: 1;
+  width: 72px;
 }
 
 .run-panel {
@@ -1125,6 +1238,71 @@ body[data-notepad="off"] #notepad { display: none; }
  * clicks landed off-target — fixed by letting the panel auto-size. */
 .run-panel.collapsed { flex: 0 0 auto; }
 .run-panel.collapsed .run-log { display: none; }
+
+/* ─── Mobile / narrow-window pattern ──────────────────────────────────
+ *
+ * Decision: collapsed-by-default with a thumb-sized expand grip.
+ *
+ * Considered alternatives:
+ *   - Bottom sheet: would need new drag mechanics that fight the existing
+ *     resize handle, plus a fresh edge-drag affordance to invoke.
+ *   - Tab fly-out: introduces a navigation pattern the desktop UI
+ *     doesn't have anywhere else.
+ *   - Collapsed-default: smallest behavioral delta — the panel already
+ *     has a collapsed state, we just default into it on small screens
+ *     and bulk up the expand button so a thumb can land on it. Live
+ *     hunts continue to show their bar (with the spinner / heartbeat
+ *     beat already wired), so the user can still tell a hunt is running
+ *     without the log eating the screen.
+ *
+ * On mobile collapsed, we also hide the bar's secondary controls (find,
+ * layer toggle, copy buttons, density tools) since they're useless when
+ * the log isn't visible and they cause the bar to wrap into three rows.
+ * The expand grip and the live status read are what matter at-a-glance. */
+@media (max-width: 800px) {
+  .run-panels {
+    /* Drop the desktop 360px floor — let the wrapper shrink to its
+     * collapsed children. When the user expands, max-height keeps it
+     * from swallowing the page. */
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 80vh;
+  }
+  /* Drag-to-resize isn't a touch affordance — and once collapsed-default
+   * is the pattern, there's no real height to drag from anyway. */
+  .run-panels-resize { display: none; }
+
+  .run-panel-bar {
+    gap: 8px;
+    padding: 7px 10px;
+  }
+  /* Promote the expand/collapse toggle into a real thumb target. The
+   * other buttons keep their compact form — secondary actions don't
+   * deserve the same gravity as "open the log". */
+  .run-panel-toggle {
+    padding: 9px 16px;
+    font-size: 13px;
+    min-height: 36px;
+  }
+
+  /* Collapsed on mobile: keep only the identity + headline + the expand
+   * button. Everything else stays mounted (so state survives) but is
+   * hidden from layout so the bar reads as one calm line. */
+  .run-panel.collapsed .log-layer-toggle,
+  .run-panel.collapsed .run-panel-density-toggle,
+  .run-panel.collapsed .run-log-find,
+  .run-panel.collapsed .run-panel-copy,
+  .run-panel.collapsed .run-panel-pause,
+  .run-panel.collapsed .run-panel-ribbon,
+  .run-panel.collapsed .run-panel-status,
+  .run-panel.collapsed .run-panel-phase-summary,
+  .run-panel.collapsed .run-panel-chips,
+  .run-panel.collapsed .run-panel-recent {
+    display: none;
+  }
+  /* Stop button stays — a running hunt can still be ended from the
+   * collapsed bar without forcing the user to expand the log first. */
+}
 
 /* Backend chip in the panel bar — small uppercase label that visually
  * distinguishes Claude from Codex when both panels are visible. */
@@ -1544,10 +1722,12 @@ body[data-notepad="off"] #notepad { display: none; }
  * the floating scroll-rejoin chip and shares the panel's flex
  * budget so the log fills available space. */
 .run-log-wrap {
-  flex: 1;
+  flex: 1 1 0;
   position: relative;
   display: flex;
-  min-height: 0;
+  /* Floor so the log never collapses to zero when the chrome above
+   * (errors tray, closer card, status row) is tall. */
+  min-height: 80px;
 }
 .run-log-wrap > .run-log { flex: 1; min-height: 0; }
 .run-panel.collapsed .run-log-wrap { display: none; }
@@ -1636,6 +1816,52 @@ body[data-notepad="off"] #notepad { display: none; }
   background: var(--keep-soft);
   color: var(--keep);
   border-color: rgba(127, 179, 158, 0.3);
+}
+
+/* ── density toggle UI (Step 2.1) ──────────────────────────
+ * Visually distinct from the layer toggle — different question. The
+ * layer toggle controls WHICH events show; this controls HOW (font
+ * size + line height). Quieter chrome (no sage active color) so the
+ * two controls don't compete for attention on the same bar. */
+.run-panel-density-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.run-panel-density-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 3px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+.run-panel-density-btn:hover { color: var(--text); }
+.run-panel-density-btn[aria-pressed="true"] {
+  background: var(--panel-2, var(--bg));
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* Compact typographic density. Comfortable is the existing default
+ * (12px / 1.5) — see the .run-log block above for the source of truth. */
+.run-log[data-density="compact"] {
+  font-size: 10px;
+  line-height: 1.3;
+}
+.run-log[data-density="compact"] .log-time {
+  font-size: 9px;
 }
 
 /* Log find — compact enough to live in the tool bar, scoped enough that it
@@ -1825,6 +2051,24 @@ body[data-notepad="off"] #notepad { display: none; }
   align-self: center;
   flex: 0 0 auto;
 }
+/* Per-phase elapsed badge (Step 2.1). Sits inside the ribbon-phase chip
+ * to the right of the phase name. Mono register, dimmer than the name —
+ * we want the phase identity to read first and the timing second. */
+.ribbon-phase-elapsed {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  opacity: 0.85;
+  text-transform: none;
+}
+.ribbon-phase[data-state="done"] .ribbon-phase-elapsed { color: var(--keep); opacity: 0.7; }
+.ribbon-phase[data-state="active"] .ribbon-phase-elapsed { color: var(--distill); opacity: 1; }
+.ribbon-phase-elapsed[data-running="true"] { animation: ribbon-elapsed-tick 1s steps(1) infinite; }
+@keyframes ribbon-elapsed-tick {
+  0%, 50%  { opacity: 1; }
+  50.01%, 100% { opacity: 0.55; }
+}
 @keyframes ribbon-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50%      { opacity: 0.5; transform: scale(0.7); }
@@ -1929,6 +2173,43 @@ body[data-notepad="off"] #notepad { display: none; }
 .vital.scouts .vital-value { color: var(--keep); }
 .vital.scouts[data-zero="true"] .vital-value { color: var(--muted); font-weight: 400; }
 .vital.cost .vital-value { color: var(--borderline); }
+
+/* ── Step 2.1 — vitals additions ──────────────────────────
+ * Velocity ($/min): same numeric register as cost; subordinated by
+ * default but goes amber when crossing $0.50/min (no JS-side zone yet —
+ * cost cap will warn anyway). */
+.vital.velocity .vital-value { color: var(--borderline); }
+
+/* Cap progress: cost-as-progress bar packed inside the vital. Bar
+ * grows green→amber→red as the run eats its budget. The numeric
+ * percentage trails the bar so the eye lands on shape first. */
+.vital.cap {
+  gap: 6px;
+}
+.vital-bar {
+  display: inline-block;
+  width: 48px;
+  height: 4px;
+  background: var(--panel-2, var(--border));
+  border-radius: 2px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.vital-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--keep);
+  transition: width 0.25s, background 0.25s;
+}
+.vital.cap[data-zone="warn"] .vital-bar-fill     { background: var(--distill); }
+.vital.cap[data-zone="critical"] .vital-bar-fill { background: var(--drop, #c46060); }
+.vital.cap[data-zone="warn"] .vital-value        { color: var(--distill); }
+.vital.cap[data-zone="critical"] .vital-value    { color: #c46060; }
+
+/* GH rate-limit remaining — color follows the warn/critical zones. */
+.vital.gh .vital-value { color: var(--text); }
+.vital.gh[data-zone="warn"] .vital-value     { color: var(--distill); }
+.vital.gh[data-zone="critical"] .vital-value { color: #c46060; }
 
 /* ─── closer card on completion ─────────────────────── */
 /*
@@ -2041,6 +2322,60 @@ body[data-notepad="off"] #notepad { display: none; }
 /* The bar needs `position: relative` for the absolutely-positioned confirm. */
 .run-panel-bar { position: relative; }
 
+/* ─── stop-with-undo toast (non-destructive stops) ───── */
+/*
+ * Used when stopping a hunt loses nothing — no saved candidates, no scouts
+ * in flight. The toast counts down 5 seconds; click "undo" to cancel,
+ * otherwise the stop fires. Sits in the bar like the confirm dialog so the
+ * two surfaces can't overlap.
+ */
+.stop-undo {
+  position: absolute;
+  right: 14px;
+  top: 100%;
+  margin-top: 6px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+}
+.stop-undo-label {
+  white-space: nowrap;
+}
+.stop-undo-count {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--keep);
+}
+.stop-undo-go {
+  font-size: 11px;
+  padding: 4px 10px;
+}
+.stop-undo-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: transparent;
+}
+.stop-undo-bar-fill {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--keep);
+  opacity: 0.7;
+}
+
 /* ─── receipt header on the run page ─────────────────── */
 /*
  * Persistent post-completion header at the top of the gem list. Same data
@@ -2120,11 +2455,109 @@ body[data-mode="ideas"] #run-picker,
 body[data-mode="ideas"] header > .tabs {
   display: none;
 }
+body[data-mode="hunts"][data-view="review"] #run-picker {
+  display: none;
+}
 .ideas-chrome { display: none; }
 body[data-mode="ideas"] .ideas-chrome {
   display: inline-flex;
   align-items: center;
   gap: 12px;
+}
+
+/* ─── review inbox controls ─────────────────────────── */
+
+.review-controls {
+  padding: 4px 4px 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.review-search-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.review-search-row input {
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 7px 9px;
+  font-family: var(--sans);
+  font-size: 13px;
+}
+.review-search-row input:focus {
+  outline: none;
+  border-color: var(--borderline);
+  box-shadow: 0 0 0 1px rgba(196, 160, 108, 0.12);
+}
+.review-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.review-chip-row,
+.review-sort-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.review-chip,
+.review-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: transparent;
+  font-size: 10.5px;
+}
+.review-chip span:last-child {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.review-chip.active,
+.review-sort-btn.active {
+  border-color: var(--borderline);
+  color: var(--borderline);
+  background: var(--borderline-soft);
+}
+.review-chip.active span:last-child { color: var(--borderline); }
+.review-chip-approved.active {
+  border-color: var(--keep);
+  color: var(--keep);
+  background: var(--keep-soft);
+}
+.review-chip-approved.active span:last-child { color: var(--keep); }
+.review-chip-rejected.active {
+  border-color: var(--drop);
+  color: var(--drop);
+  background: var(--drop-soft);
+}
+.review-chip-rejected.active span:last-child { color: var(--drop); }
+.review-sort-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.review-empty {
+  padding: 24px 16px;
+  color: var(--muted);
+}
+.review-empty-title {
+  font-size: 13px;
+  font-style: italic;
+  margin-bottom: 10px;
+}
+.review-empty-action {
+  background: transparent;
 }
 
 /* ─── ideas mode section headers ─────────────────────── */
@@ -3489,8 +3922,19 @@ kbd {
   padding: 8px 14px;
   border-top: 1px solid var(--border);
   background: var(--panel);
+  /* Bound vertical real estate — when several error cards stack the tray
+   * used to eat the whole panel and hide the log. Now it scrolls internally
+   * and the log keeps its share of the panel. */
+  max-height: 40%;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .run-panel-errors[hidden] { display: none; }
+.run-panel-errors::-webkit-scrollbar { width: 6px; }
+.run-panel-errors::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
 
 .run-panel-recent {
   display: flex;

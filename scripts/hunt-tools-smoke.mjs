@@ -86,12 +86,113 @@ try {
   assert.equal(out.assignments.length, 5);
   assert.deepEqual(out.profiles_used, ['library']);
 
+  out = runTool('compile-assignments', {
+    run_id: runId,
+    backend: 'codex',
+    topic: 'We are building Security Observatory, a local-first repo security dashboard for modern AI-era codebases. The app runs open-source scanners for SBOM, SARIF, SLSA, CI/CD security, and prompt injection tooling.',
+  });
+  assert.equal(out.assignments.length, 5);
+  assert.ok(out.assignments.some((assignment) => assignment.query === 'sbom vulnerability'));
+  assert.ok(out.assignments.some((assignment) => assignment.query === 'prompt injection framework'));
+  assert.ok(out.assignments.every((assignment) => !assignment.query.includes('building security observatory')));
+
   out = runTool('memory-packet', { run_id: runId });
   assert.equal(out.status, 'ok');
 
   out = runTool('preflight-assignments', { run_id: runId, offline: true });
   assert.equal(out.status, 'ok');
   assert.equal(out.assignments_passed, 5);
+
+  // ─── compile-assignments-web (Phase 3.2) ─────────────────────────
+  // Classifier should pick gov-pattern, queries should include
+  // site-restricted ones for the named .dk domains, and offline
+  // preflight should pass without `no_viable_assignments`.
+  out = runTool('compile-assignments-web', {
+    run_id: runId,
+    backend: 'claude',
+    topic: 'Public Sector Design Dialect — mine borger.dk, virk.dk, sundhed.dk for form, status, color, microcopy, trust',
+  });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.search_backend, 'web');
+  assert.equal(out.assignments.length, 5);
+  assert.deepEqual(out.profiles_used, ['gov-pattern']);
+  assert.ok(
+    out.assignments.every((a) => a.search_kind === 'web'),
+    'web assignments should all have search_kind="web"',
+  );
+  assert.ok(
+    out.assignments.some((a) => a.query.startsWith('site:borger.dk')),
+    'expected a site:borger.dk query',
+  );
+  assert.ok(
+    out.assignments.some((a) => a.language === 'da'),
+    'expected at least one Danish-language slot',
+  );
+  assert.ok(
+    out.assignments.every((a) => typeof a.profile_gem_def === 'string' && a.profile_gem_def.length > 0),
+    'web assignments must carry their profile_gem_def',
+  );
+
+  // Profile override + classifier coverage for the second profile slot.
+  out = runTool('compile-assignments-web', {
+    run_id: runId,
+    backend: 'claude',
+    topic: 'PROFILE=competitor: notion vs asana vs monday onboarding patterns',
+  });
+  assert.deepEqual(out.profiles_used, ['competitor']);
+  assert.ok(out.assignments.every((a) => a.profile === 'competitor'));
+
+  // Offline preflight handles web rows the same way it handles
+  // GitHub rows.
+  out = runTool('preflight-assignments', { run_id: runId, offline: true });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.assignments_passed, 5);
+
+  // Mocked web preflight — exercises the real assess path without
+  // actually shelling out to `claude --print`.
+  const mockedAssignment = {
+    scout_id: 'wave-mock',
+    search_kind: 'web',
+    query: 'site:borger.dk form pattern',
+    profile: 'gov-pattern',
+    tier: 'T1',
+    language: 'da',
+    flavor: 'form',
+    site: 'borger.dk',
+    mock_results: [
+      {
+        url: 'https://borger.dk/forms/foo',
+        title: 'Borger.dk form pattern',
+        excerpt: 'How to use the form pattern correctly. Pattern guidance for borger services.',
+      },
+      {
+        url: 'https://borger.dk/forms/bar',
+        title: 'Another borger form',
+        excerpt: 'A second form pattern page with rule and rationale.',
+      },
+      {
+        url: 'https://random-blog.com/borger-forms',
+        title: 'Borger forms blog post',
+        excerpt: 'Some unrelated chatter.',
+      },
+    ],
+  };
+  out = runTool('preflight-assignments', {
+    run_id: runId,
+    assignments: [mockedAssignment],
+  });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.assignments_passed, 1);
+  const mockRow = out.results[0];
+  assert.equal(mockRow.passed, true);
+  assert.ok(mockRow.plausible >= 2, `expected ≥2 plausible hits, got ${mockRow.plausible}`);
+  // The off-domain result must be rejected by the `site:` gate.
+  assert.ok(
+    mockRow.top_hits.some(
+      (h) => h.status === 'NOISE' && /random-blog\.com/.test(h.url || ''),
+    ),
+    'off-domain hit must be flagged NOISE',
+  );
 
   const scoutFile = path.join(root, 'digest', 'runs', runId, 'scouts', 'wave1-1.json');
   fs.writeFileSync(scoutFile, JSON.stringify([
@@ -159,13 +260,36 @@ try {
   assert.equal(out.status, 'duplicate');
   assert.equal(out.manifest_count, 1);
 
+  // Web-backend pending gem — proves the gems table accepts web rows
+  // (source_key shaped `web:<canonical-url>`, no schema migration).
+  writeWebPendingGem('003', 'Borger.dk form pattern', 'https://borger.dk/blanket/123?utm_source=hunt');
+  out = runTool('record-gem', { run_id: runId, rank: '003' });
+  assert.equal(out.status, 'new', 'web pending gem should record as new');
+  assert.equal(out.source_key, 'web:https://borger.dk/blanket/123');
+  const webRows = dbRows("SELECT source_key FROM gems WHERE source_key LIKE 'web:%';");
+  assert.equal(webRows.length, 1);
+  assert.equal(webRows[0].source_key, 'web:https://borger.dk/blanket/123');
+
   out = runTool('build-synthesis-packet', { run_id: runId });
   assert.equal(out.status, 'ok');
-  assert.equal(out.gems.length, 1);
+  assert.equal(out.gems.length, 2);
   assert.match(out.gems[0].caveat, /could disappoint/);
+  assert.ok(out.gems.some((g) => g.title === 'Borger.dk form pattern'));
 
   out = runTool('finalize-run', { run_id: runId, candidates_promoted: 1 });
   assert.equal(out.status, 'ok');
+
+  const malformed = spawnTool([
+    'mark-phase',
+    '--run-id', runId,
+    '--phase', 'final_eval',
+    '--status', 'done',
+    'node',
+    'scripts/hunt-tools.mjs',
+    'finalize-run',
+  ]);
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stdout, /unexpected positional argument/);
 
   console.log('hunt-tools-smoke passed');
 } finally {
@@ -181,7 +305,15 @@ function dbRows(sql) {
 }
 
 function runTool(command, input) {
-  const result = spawnSync(process.execPath, [tool, command, '--input', JSON.stringify(input)], {
+  const result = spawnTool([command, '--input', JSON.stringify(input)]);
+  if (result.status !== 0) {
+    throw new Error(`${command} failed\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+  }
+  return JSON.parse(result.stdout);
+}
+
+function spawnTool(args) {
+  return spawnSync(process.execPath, [tool, ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -189,10 +321,34 @@ function runTool(command, input) {
       REPO_HUNTER_DB: db,
     },
   });
-  if (result.status !== 0) {
-    throw new Error(`${command} failed\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
-  }
-  return JSON.parse(result.stdout);
+}
+
+function writeWebPendingGem(rank, title, url) {
+  fs.writeFileSync(
+    path.join(root, 'digest', 'runs', runId, 'pending-gems', `${rank}.json`),
+    JSON.stringify({
+      title,
+      summary: 'A web-backend gem summary.',
+      verdict: 'KEEP',
+      confidence: 0.7,
+      tier: 'web',
+      language: 'da',
+      flavor: 'pattern',
+      ecosystem: 'gov-dk',
+      domain: 'design-dialect',
+      profile: 'library',
+      search_kind: 'web',
+      source: {
+        backend: 'web',
+        url,
+        title,
+        favicon: 'https://borger.dk/favicon.ico',
+        fetched_at: '2026-05-20T10:30:00Z',
+      },
+      content_md: '# Page excerpt\n\nThe rendered borger.dk pattern…',
+      notes_md: '# Notes\n\n## Where this could disappoint\nIt may not generalize.\n',
+    }),
+  );
 }
 
 function writePendingGem(rank, title, verdict, sourcePath) {

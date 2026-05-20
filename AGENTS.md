@@ -43,7 +43,7 @@ Read-only viewer. Does not start a hunt. Do not run a real hunt to
   schema), `state/findings.db` (cross-run memory — never `rm`),
   `desktop-build.sh` / `wrapper.swift` (owned by the `appify` skill +
   the wrapper-quit-dialog patch from `repo-hunter` skill).
-- **Verify cheaply.** `.adx/verification.json` has five smoke probes,
+- **Verify cheaply.** `.adx/verification.json` has six smoke probes,
   none of which spend money. Run those instead of a real hunt.
 - **If something failed mid-hunt or post-crash,** read
   `.adx/recovery.md`.
@@ -62,13 +62,13 @@ miss them:
   SSE events, `runs.backend` column). Two hunts of the *same* backend
   are still rejected; concurrent same-backend hunts would hammer GitHub
   burst-shaping and corrupt the marker contract.
-- **Don't drop `--verbose`** from the `claude` spawn at
-  `viewer/server.mjs:547-548`. Required by `--output-format stream-json`
-  — without it the output is silently useless.
-- **Don't string-concat SQL.** Use the `sq()` helper at
-  `viewer/server.mjs:176`.
-- **Don't remove the `state/in-progress.json` writes.** That file is
-  the wrapper.swift contract — without it, Cmd+Q during a hunt
+- **Don't drop `--verbose`** from the `claude` args in
+  `buildClaudeLaunch` (`viewer/server.mjs`). Required by
+  `--output-format stream-json` — without it the output is silently useless.
+- **Don't string-concat SQL.** Use the `sq()` helper in
+  `viewer/server.mjs`.
+- **Don't remove the `state/in-progress.<backend>.json` marker writes.**
+  Those files are the wrapper.swift contract — without them, Cmd+Q during a hunt
   silently kills the orchestrator.
 - **Don't add a wave 3** to the orchestrator. Tune queries, not depth.
 - **Don't generalize the bucket vocabulary.** The three buckets

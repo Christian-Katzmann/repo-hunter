@@ -4,11 +4,11 @@
     {
       "id": "hunt-cli-bypasses-budget-cap",
       "area": "hunt entry point",
-      "paths": ["orchestrator/start-nightly.sh", "viewer/server.mjs:29", "viewer/server.mjs:551"],
-      "risk": "The CLI path (`orchestrator/start-nightly.sh` → `claude \"$(cat orchestrator/hunt.md)\"`) does NOT pass `--max-budget-usd` to claude. The viewer path does ($10 cap). An agent told to 'kick off a hunt to test' may pick CLI and there is nothing capping spend.",
+      "paths": ["orchestrator/start-nightly.sh:44", "viewer/server.mjs:1921", "viewer/server.mjs:1931"],
+      "risk": "The CLI path (`orchestrator/start-nightly.sh` → `claude \"$(cat orchestrator/hunt.md)\"`) does NOT pass `--max-budget-usd` to claude and does not write an in-progress marker. The viewer-spawned Claude backend does include the $10 cap. An agent told to 'kick off a hunt to test' may pick CLI and there is nothing capping spend.",
       "required_behavior": "Use hunt-viewer (POST /api/runs/new) by default. Use hunt-cli only when the viewer is unavailable, and only with explicit user approval.",
       "approval": "human_required",
-      "evidence": ["viewer/server.mjs line 551 'max-budget-usd'", "orchestrator/start-nightly.sh line 44"]
+      "evidence": ["viewer/server.mjs buildClaudeLaunch includes '--max-budget-usd'", "orchestrator/start-nightly.sh line 44 starts claude directly"]
     },
     {
       "id": "in-progress-marker-load-bearing",
@@ -23,10 +23,10 @@
       "id": "concurrent-writers-corrupt-wal",
       "area": "state DB",
       "paths": ["state/findings.db", "state/findings.db-wal", "viewer/server.mjs"],
-      "risk": "SQLite WAL mode is enabled (state/init.sh:21). WAL handles two concurrent writers correctly when each uses INSERT OR IGNORE on the gems UNIQUE constraint (the orchestrator prompts encode this race-safe pattern). What WAL does NOT survive is unrelated processes (a CLI hunt or hand-run sqlite session) writing while the viewer's hunts are in flight — the per-backend activeRuns Map only tracks viewer-spawned hunts.",
+      "risk": "SQLite WAL mode is enabled (state/init.sh:25). WAL handles two concurrent writers correctly when each uses INSERT OR IGNORE on the gems UNIQUE constraint (the orchestrator prompts encode this race-safe pattern). What WAL does NOT survive is unrelated processes (a CLI hunt or hand-run sqlite session) writing while the viewer's hunts are in flight — the per-backend activeRuns Map only tracks viewer-spawned hunts.",
       "required_behavior": "Never run hunt-cli while the viewer has any hunts running. The per-backend activeRuns guard prevents two viewer-spawned hunts of the same backend; it does NOT prevent CLI-direct DB writes during a hunt.",
       "approval": "advisory",
-      "evidence": ["state/init.sh line 21 'PRAGMA journal_mode = WAL'", "orchestrator/hunt.md 'INSERT OR IGNORE' race-safe dedup section"]
+      "evidence": ["state/init.sh line 25 'PRAGMA journal_mode = WAL'", "orchestrator/hunt.md 'INSERT OR IGNORE' race-safe dedup section"]
     },
     {
       "id": "desktop-install-writes-outside-repo",
@@ -53,12 +53,12 @@
       "risk": "The per-backend activeRuns guard rejects a second hunt of an already-running backend with a 409. One Claude + one Codex IS allowed (they share GitHub rate budgets but not provider rate budgets, and the server keys all per-run state by backend). Lifting the same-backend guard lets two same-backend hunts hammer GitHub burst-shaping AND breaks the in-progress marker contract.",
       "required_behavior": "Do not allow two activeRuns entries for the same backend. Cross-backend (Claude + Codex) is fine.",
       "approval": "advisory",
-      "evidence": ["~/Dev/skills/repo-hunter/SKILL.md anti-pattern: 'Don't run two hunts of the same backend at once'"]
+      "evidence": ["viewer/server.mjs startRun activeRuns.has(safeBackend) guard", "~/Dev/skills/repo-hunter/SKILL.md anti-pattern: 'Don't run two hunts of the same backend at once'"]
     },
     {
       "id": "do-not-drop-verbose-flag",
       "area": "claude spawn",
-      "paths": ["viewer/server.mjs:547-548"],
+      "paths": ["viewer/server.mjs:1927-1928"],
       "risk": "`--verbose` is required by `--output-format=stream-json`. Dropping `--verbose` silently produces useless output (no streamed events).",
       "required_behavior": "Keep `--verbose` paired with `--output-format stream-json` in the claude spawn args.",
       "approval": "advisory",
@@ -67,11 +67,11 @@
     {
       "id": "do-not-string-concat-sql",
       "area": "DB writes",
-      "paths": ["viewer/server.mjs:176"],
+      "paths": ["viewer/server.mjs:279"],
       "risk": "Single quotes in titles/summaries break naive string-concat SQL. The `sq()` helper does the `''` escape correctly. New SQL written without it will eventually corrupt or fail on a real-world title.",
       "required_behavior": "Use `sq()` for every string literal in SQL. Do not introduce a new escape pattern.",
       "approval": "advisory",
-      "evidence": ["viewer/server.mjs line 176 sq() definition", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+      "evidence": ["viewer/server.mjs line 279 sq() definition", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
     },
     {
       "id": "do-not-add-wave-3",
@@ -89,7 +89,34 @@
       "risk": "The bucket vocabulary encodes a triage workflow: `shortlist` → `approved` for the positive curation arc, plus `rejected` for already-considered dismissals (negative evidence so gems aren't re-evaluated each run). Generalizing to `open`/`closed` or adding a fourth bucket loses this; the dashboard becomes a generic list, not a workflow.",
       "required_behavior": "Don't rename the three buckets, and don't add a fourth without a real curation reason. Any change must update state/init.sh CHECK constraint, viewer/server.mjs validators (getBucketGems + setGemStatus), and viewer/app.js (VIEWS array, BUCKET_META, tab buttons) in lockstep.",
       "approval": "advisory",
-      "evidence": ["state/init.sh CHECK constraint on gem_status.status", "~/Dev/skills/repo-hunter/SKILL.md anti-patterns"]
+      "evidence": ["state/init.sh gem_status.status CHECK constraint", "viewer/server.mjs setGemStatus validator", "viewer/app.js BUCKET_META"]
+    },
+    {
+      "id": "closer-status-must-reflect-exit-truth",
+      "area": "run lifecycle",
+      "paths": ["viewer/server.mjs"],
+      "risk": "The orchestrator child.on('exit', ...) handler used to map every non-paused exit to status: 'completed' before the broadcast('done', ...) call. Crashes, OOMs, and non-zero exit codes rendered the green 'Hunt complete' closer card — the terminal lied. Step 1.1 of Session 4 fixed this by ranking pausedExit > cancelling > signal > code !== 0 > completed. The same ranking applies to the synth-pass exit handler (synthChild.on('exit')).",
+      "required_behavior": "Both exit handlers MUST compute final status from snapshot.status === 'cancelling', signal, and code. Do not collapse to a single 'completed' default. The client (handleStreamDone in viewer/app.js) trusts data.status first and only falls back to code/signal — keep that ordering symmetric with the server.",
+      "approval": "advisory",
+      "evidence": ["viewer/server.mjs orchestrator exit handler (final-status block before broadcast('done'))", "viewer/server.mjs synth exit handler (cancellingSynth / synthStatus block)", "viewer/app.js handleStreamDone explicit-status branch"]
+    },
+    {
+      "id": "pause-sentinel-must-be-awaited",
+      "area": "run lifecycle",
+      "paths": ["viewer/server.mjs"],
+      "risk": "pauseRun used to fire-and-forget the paused.json write with .catch(() => {}). The HTTP handler returned 200 paused:true even if the disk write failed. On reload, no sentinel meant no Resume affordance — the run looked lost. Step 1.1 of Session 4 made pauseRun async, awaited the writeFile, returned a structured {paused, reason, error} result, and bumped the status setter to AFTER the successful write so a failed pause never leaves activeRuns in 'paused' state with no sentinel on disk.",
+      "required_behavior": "Do not revert pauseRun to fire-and-forget. The sentinel write must succeed before the orchestrator is SIGTERM'd and before the panel is told 'paused'. The HTTP handler at /api/runs/current/pause must surface a 500 on sentinel-write-failure, not a silent 200.",
+      "approval": "advisory",
+      "evidence": ["viewer/server.mjs pauseRun async function (await fs.writeFile)", "viewer/server.mjs /api/runs/current/pause handler returns 500 on sentinel-write-failed"]
+    },
+    {
+      "id": "candidate-count-must-track-push",
+      "area": "run panel",
+      "paths": ["viewer/app.js"],
+      "risk": "The stop-confirm dialog and closer card read st.candidatesCount, but the live SSE candidate handler only pushed to st.candidates without incrementing the count. candidatesCount was reset by the 5s /api/runs/current poller — so for up to 5 seconds after a candidate landed, the stop dialog showed '0 found' even though chips were visibly on the strip. Step 1.1 of Session 4 incremented candidatesCount on push and hardened the two consumers to Math.max(candidatesCount, candidates.length).",
+      "required_behavior": "Treat candidates.length and candidatesCount as a co-maintained pair during the live stream. Any new candidate-event branch in handleStreamEvent that pushes to st.candidates must also update st.candidatesCount. The poller may reset candidatesCount to the server's canonical value — that is acceptable because the next SSE candidate event will re-sync it; consumers that take Math.max() are robust to the brief mismatch.",
+      "approval": "advisory",
+      "evidence": ["viewer/app.js handleStreamEvent candidate branch (st.candidatesCount = st.candidates.length)", "viewer/app.js openStopConfirm saved = Math.max(...)", "viewer/app.js renderCloserCard cands = Math.max(...)"]
     },
     {
       "id": "stray-stderr-files-at-root",

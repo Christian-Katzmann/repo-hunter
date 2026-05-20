@@ -1,0 +1,29 @@
+{
+  "timestamp": "2026-05-07T17:21:53Z",
+  "previous_implementation": ".adx/implementation/2026-05-03T183648Z.json",
+  "previous_re_audit": null,
+  "drift_findings": {
+    "add": [
+      "Boot contract .adx/README.md",
+      "Computed-layer contract",
+      "Module map"
+    ],
+    "update": [
+      "Per-backend in-progress marker claims and probe",
+      "hunt-viewer success status 202 -> 200",
+      "desktop icon source path",
+      "smoke probe count",
+      "stale risk line references",
+      ".adx/audit/latest.json"
+    ],
+    "remove": []
+  },
+  "socraticode_state": "available_indexed",
+  "applied": true,
+  "applied_via": "adx-implement",
+  "remaining_adx_debt": [
+    "Pattern-level repo-hunter skill still mentions legacy state/in-progress.json.",
+    "No real hunt was run; only read-only ADX and smoke validations were used.",
+    "Memory and probe/eval contracts remain intentionally skipped."
+  ]
+}

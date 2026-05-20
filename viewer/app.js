@@ -4,7 +4,7 @@
 const $  = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
 
-const VIEWS = ['findings', 'shortlist', 'approved', 'rejected'];
+const VIEWS = ['findings', 'review', 'shortlist', 'approved', 'rejected'];
 const MODES = ['hunts', 'ideas'];
 
 const state = {
@@ -13,9 +13,15 @@ const state = {
   currentRun: null,        // findings manifest, lazy-loaded for the findings tab
   currentGem: null,        // detail panel content
   bucketGems: { shortlist: [], approved: [], rejected: [] },
+  reviewGems: [],          // cross-run review inbox, one row per source_key
   view: 'findings',
   huntsFilter: {
     search: '',
+  },
+  reviewFilter: {
+    scope: 'needs_review', // needs_review | untriaged | shortlist | approved | rejected | all
+    search: '',
+    sort: 'oldest',        // oldest | recent | confidence | seen
   },
   // Top-level mode: 'hunts' shows runs/gems, 'ideas' shows the curated
   // insights library (sibling to reuse-kit, populated by the consultant
@@ -41,8 +47,44 @@ const state = {
 };
 
 async function api(p, opts) {
-  const res = await fetch(p, opts);
-  if (!res.ok) throw new Error(`${res.status} ${p}`);
+  let res;
+  try {
+    res = await fetch(p, opts);
+  } catch (netErr) {
+    // Network-level failure (server down, DNS, etc). Surface a clear,
+    // tagged error so callers can render "is the viewer server running?"
+    // instead of a bare TypeError.
+    const err = new Error(`network error · ${p}`);
+    err.status = 0;
+    err.path = p;
+    err.network = true;
+    err.serverMessage = netErr?.message || '';
+    throw err;
+  }
+  if (!res.ok) {
+    // Try to extract the server's structured `error` field so the panel
+    // can show "topic is required" instead of "400 /api/runs/new".
+    let serverMessage = '';
+    try {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const body = await res.json();
+        serverMessage = body?.error || body?.message || '';
+      } else {
+        const txt = await res.text();
+        // Only adopt short, single-line text — long HTML stacks aren't
+        // useful as a headline. They land in technical-details if needed.
+        if (txt && txt.length < 240 && !txt.includes('<')) serverMessage = txt.trim();
+      }
+    } catch { /* body parse failure isn't actionable; fall through */ }
+    const err = new Error(serverMessage
+      ? `${res.status} ${p} — ${serverMessage}`
+      : `${res.status} ${p}`);
+    err.status = res.status;
+    err.path = p;
+    err.serverMessage = serverMessage;
+    throw err;
+  }
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res.text();
 }
@@ -77,9 +119,18 @@ async function loadRuns() {
   // in-progress runs are still in the dropdown but shouldn't be the landing
   // view — falling into them out of the gate gives a "the app looks broken"
   // first impression. If every run is incomplete, fall back to the first.
+  //
+  // We hydrate the gem list (manifest + synthesis), but not the bottom
+  // run panel — opening a fresh tab into yesterday's log wall is jarring
+  // and reads as "the hunt is still running" when it isn't. The panel
+  // only comes up live for an in-progress run (via SSE) or when the user
+  // explicitly picks a run from the dropdown.
   const firstComplete =
     state.runs.find((r) => !r.incomplete && !r.in_progress) || state.runs[0];
-  await loadRun(firstComplete.timestamp, { autoSynthesis: false });
+  await loadRun(firstComplete.timestamp, {
+    autoSynthesis: false,
+    hydrateHistoricalPanel: false,
+  });
 }
 
 // ─── run picker (custom combobox) ─────────────────────
@@ -111,18 +162,39 @@ function runBackendIcon(backend) {
   return `<span class="run-backend-icon ${b}" title="${b}">${svg}</span>`;
 }
 
+function backendDisplayName(backend) {
+  return backend === 'codex' ? 'Codex' : 'Claude';
+}
+
 function runDisplayName(r) {
   if (r.in_progress) return 'running…';
   return r.nickname || formatRunDate(r.timestamp);
 }
 
-// "2026-05-03-2244" → "03/05/26-2244" (DD/MM/YY-HHMM). Falls back to
-// the input on shape mismatch.
+// Render a run-id timestamp as "DD/MM/YY-HHMM". Three shapes ship in
+// digest/runs/ + .adx/ today:
+//   1. "2026-05-03-2244"        — legacy minute granularity
+//   2. "2026-05-04-084847"      — mid-era second granularity (no T/Z)
+//   3. "2026-05-07T172153Z"     — current ISO-compact (T separator, Z suffix)
+// All three render to minute precision so the dropdown stays compact;
+// seconds, when present, are dropped. Falls back to the raw input on
+// any shape mismatch (incomplete-run folders, hand-named runs, etc).
 function formatRunDate(ts) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})-(\d{4})$/.exec(ts || '');
-  if (!m) return ts || '';
-  const [, year, month, day, time] = m;
-  return `${day}/${month}/${year.slice(2)}-${time}`;
+  if (!ts) return '';
+  const s = String(ts);
+  // Shape 3: 2026-05-07T172153Z (or any HHMMSS / HHMMSSZ with a T separator)
+  let m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})(\d{2})(?:\d{2})?Z?$/.exec(s);
+  if (m) {
+    const [, year, month, day, hh, mm] = m;
+    return `${day}/${month}/${year.slice(2)}-${hh}${mm}`;
+  }
+  // Shapes 1 & 2: dash-separated, four- or six-digit time
+  m = /^(\d{4})-(\d{2})-(\d{2})-(\d{2})(\d{2})(?:\d{2})?$/.exec(s);
+  if (m) {
+    const [, year, month, day, hh, mm] = m;
+    return `${day}/${month}/${year.slice(2)}-${hh}${mm}`;
+  }
+  return s;
 }
 
 function buildRunOptionHTML(r) {
@@ -314,7 +386,7 @@ function wireRunPicker() {
   });
 }
 
-async function loadRun(ts, { autoSynthesis = true } = {}) {
+async function loadRun(ts, { autoSynthesis = true, hydrateHistoricalPanel = true } = {}) {
   setRunPickerValue(ts);
   state.currentRunId = ts;
   // Special states: in-progress runs render the live panel and findings
@@ -335,8 +407,11 @@ async function loadRun(ts, { autoSynthesis = true } = {}) {
   // run, hydrate the panel from disk so the user can review what happened.
   // Two backends can run in parallel — only show the historical panel for
   // the run's actual backend, and only if no live run for that backend is
-  // currently visible.
-  await loadHistoricalPanelIfApplicable(ts, run);
+  // currently visible. Skipped on initial page load — see loadRuns()'s
+  // hydrateHistoricalPanel:false call for the rationale.
+  if (hydrateHistoricalPanel) {
+    await loadHistoricalPanelIfApplicable(ts, run);
+  }
 
   if (autoSynthesis && run.synthesis_written) {
     await loadSynthesisIntoDetail();
@@ -372,11 +447,13 @@ async function loadHistoricalPanelIfApplicable(ts, run) {
   //   3. Header config from the naive run.log parser (fallback only).
   // Depth/preset aren't recorded post-run anywhere, so stay as '?'.
   const headerCfg = data.header?.config || {};
+  const launchCfg = (data.events || []).find((ev) => ev.type === 'launch')?.payload || {};
   const config = run.config || {
-    backend,
+    backend: launchCfg.backend || backend,
     topic: run.topic || headerCfg.topic || '',
     depth: headerCfg.depth || '?',
     preset: headerCfg.preset || '?',
+    model: launchCfg.model || headerCfg.model || '',
   };
   // Determine completion status from manifest + paused sentinel.
   let status = 'completed';
@@ -526,6 +603,7 @@ function huntGemSearchText(gem) {
     gem.domain,
     gem.verdict,
     gem.status,
+    gem.review_status,
     gem.status_note,
   ]
     .filter(Boolean)
@@ -591,6 +669,243 @@ function restoreHuntsFilterFocus(shouldRestore, selStart, selEnd) {
   }
 }
 
+// ─── cross-run review inbox ───────────────────────────
+//
+// The review inbox is not a fourth bucket. It is a cross-run lens over
+// every known gem, with "untriaged" derived from the absence of any
+// gem_status row and "needs review" meaning untriaged + shortlist.
+
+const REVIEW_SCOPES = [
+  { key: 'needs_review', label: 'needs review' },
+  { key: 'untriaged', label: 'untriaged' },
+  { key: 'shortlist', label: 'shortlist' },
+  { key: 'approved', label: 'approved' },
+  { key: 'rejected', label: 'rejected' },
+  { key: 'all', label: 'all' },
+];
+
+const REVIEW_SORTS = [
+  { key: 'oldest', label: 'oldest' },
+  { key: 'recent', label: 'recent' },
+  { key: 'confidence', label: 'confidence' },
+  { key: 'seen', label: 'seen' },
+];
+
+async function showReviewInbox() {
+  setView('review');
+  state.currentGem = null;
+  renderEmptyDetail();
+  await loadReviewInbox();
+}
+
+async function loadReviewInbox({ activeSourceKey = null } = {}) {
+  try {
+    state.reviewGems = await api('/api/review-gems');
+    renderReviewInbox({ activeSourceKey });
+  } catch (e) {
+    $('#gem-list').innerHTML = `<div class="empty">Error: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function setReviewFilter(patch) {
+  state.reviewFilter = { ...state.reviewFilter, ...patch };
+  renderReviewInbox({
+    preserveFocus: true,
+    activeSourceKey: state.currentGem?.source_key || null,
+  });
+}
+
+function reviewStatus(gem) {
+  return gem.review_status || gem.status || 'untriaged';
+}
+
+function reviewScopeMatches(gem, scope) {
+  const status = reviewStatus(gem);
+  if (scope === 'all') return true;
+  if (scope === 'needs_review') return status === 'untriaged' || status === 'shortlist';
+  return status === scope;
+}
+
+function reviewSearchText(gem) {
+  return [
+    huntGemSearchText(gem),
+    gem.review_status,
+    gem.first_seen,
+    gem.last_seen,
+    gem.seen_count,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function reviewTimestamp(gem) {
+  return gem.status_changed_at || gem.last_seen || gem.first_seen || '';
+}
+
+function applyReviewFilters(gems, f) {
+  const q = f.search.trim().toLowerCase();
+  const needles = q.split(/\s+/).filter(Boolean);
+  const filtered = gems.filter((gem) =>
+    reviewScopeMatches(gem, f.scope) &&
+    needles.every((needle) => reviewSearchText(gem).includes(needle))
+  );
+
+  filtered.sort((a, b) => {
+    if (f.sort === 'confidence') {
+      return (b.confidence ?? b.best_confidence ?? 0) - (a.confidence ?? a.best_confidence ?? 0);
+    }
+    if (f.sort === 'seen') {
+      return (b.seen_count || 0) - (a.seen_count || 0) ||
+        reviewTimestamp(b).localeCompare(reviewTimestamp(a));
+    }
+    if (f.sort === 'recent') {
+      return reviewTimestamp(b).localeCompare(reviewTimestamp(a));
+    }
+    // Oldest first: the working queue should surface neglected items before
+    // the shiny fresh ones.
+    return reviewTimestamp(a).localeCompare(reviewTimestamp(b));
+  });
+  return filtered;
+}
+
+function countReviewScopes(gems) {
+  const counts = { all: gems.length, needs_review: 0, untriaged: 0, shortlist: 0, approved: 0, rejected: 0 };
+  for (const gem of gems) {
+    const status = reviewStatus(gem);
+    if (counts[status] != null) counts[status] += 1;
+    if (status === 'untriaged' || status === 'shortlist') counts.needs_review += 1;
+  }
+  return counts;
+}
+
+function renderReviewInbox({ preserveFocus = false, activeSourceKey = null } = {}) {
+  const list = $('#gem-list');
+  let focusedId = null, selStart = null, selEnd = null;
+  if (preserveFocus && document.activeElement) {
+    focusedId = document.activeElement.id;
+    selStart = document.activeElement.selectionStart;
+    selEnd = document.activeElement.selectionEnd;
+  }
+
+  const filtered = applyReviewFilters(state.reviewGems, state.reviewFilter);
+  list.innerHTML = '';
+  list.appendChild(buildReviewControls(filtered));
+
+  if (!state.reviewGems.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.innerHTML = 'No gems in cross-run memory yet.';
+    list.appendChild(empty);
+    return;
+  }
+
+  if (!filtered.length) {
+    list.appendChild(buildReviewEmptyState());
+  } else {
+    for (const gem of filtered) {
+      const card = buildGemCard(gem, 'review');
+      if (activeSourceKey && card.dataset.sourceKey === activeSourceKey) card.classList.add('active');
+      list.appendChild(card);
+    }
+  }
+
+  if (focusedId) {
+    const el = document.getElementById(focusedId);
+    if (el) {
+      el.focus();
+      if (selStart != null && el.setSelectionRange) {
+        try { el.setSelectionRange(selStart, selEnd); } catch {}
+      }
+    }
+  }
+}
+
+function buildReviewControls(filtered) {
+  const f = state.reviewFilter;
+  const root = document.createElement('div');
+  root.className = 'review-controls';
+  const counts = countReviewScopes(state.reviewGems);
+
+  const searchRow = document.createElement('div');
+  searchRow.className = 'review-search-row';
+  const search = document.createElement('input');
+  search.id = 'review-search';
+  search.type = 'search';
+  search.setAttribute('role', 'searchbox');
+  search.setAttribute('aria-label', 'Search review inbox');
+  search.placeholder = 'search all gems...';
+  search.value = f.search;
+  search.addEventListener('input', (e) => setReviewFilter({ search: e.target.value }));
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && f.search) {
+      e.preventDefault();
+      setReviewFilter({ search: '' });
+    }
+  });
+  searchRow.appendChild(search);
+
+  const count = document.createElement('span');
+  count.className = 'review-count';
+  count.textContent = f.search ? `${filtered.length}/${state.reviewGems.length}` : `${filtered.length}`;
+  searchRow.appendChild(count);
+  root.appendChild(searchRow);
+
+  const chipRow = document.createElement('div');
+  chipRow.className = 'review-chip-row';
+  chipRow.setAttribute('role', 'radiogroup');
+  chipRow.setAttribute('aria-label', 'Review scope');
+  for (const scope of REVIEW_SCOPES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `review-chip review-chip-${scope.key}`;
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-checked', f.scope === scope.key ? 'true' : 'false');
+    if (f.scope === scope.key) btn.classList.add('active');
+    btn.innerHTML = `<span>${scope.label}</span><span>${counts[scope.key] || 0}</span>`;
+    btn.addEventListener('click', () => setReviewFilter({ scope: scope.key }));
+    chipRow.appendChild(btn);
+  }
+  root.appendChild(chipRow);
+
+  const sortRow = document.createElement('div');
+  sortRow.className = 'review-sort-row';
+  const sortLabel = document.createElement('span');
+  sortLabel.className = 'review-sort-label';
+  sortLabel.textContent = 'sort:';
+  sortRow.appendChild(sortLabel);
+  for (const sort of REVIEW_SORTS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'review-sort-btn';
+    if (f.sort === sort.key) btn.classList.add('active');
+    btn.textContent = sort.label;
+    btn.addEventListener('click', () => setReviewFilter({ sort: sort.key }));
+    sortRow.appendChild(btn);
+  }
+  root.appendChild(sortRow);
+
+  return root;
+}
+
+function buildReviewEmptyState() {
+  const f = state.reviewFilter;
+  const wrap = document.createElement('div');
+  wrap.className = 'review-empty';
+  const title = document.createElement('div');
+  title.className = 'review-empty-title';
+  title.textContent = f.search
+    ? `No gems match "${f.search}".`
+    : 'No gems in this review slice.';
+  wrap.appendChild(title);
+  if (f.scope !== 'all') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'review-empty-action';
+    btn.textContent = 'show all gems';
+    btn.addEventListener('click', () => setReviewFilter({ scope: 'all', search: '' }));
+    wrap.appendChild(btn);
+  }
+  return wrap;
+}
+
 // buildReceiptCard renders a single per-run header card for the run page.
 // Same data the closer card surfaces (kept/rejected counts, elapsed, cost,
 // nickname); different placement and persistence — sits above synthesis
@@ -622,10 +937,11 @@ function buildReceiptCard(run) {
       : ''}
   `;
   card.querySelector('.receipt-resume')?.addEventListener('click', async () => {
-    await fetch(
-      `/api/runs/${encodeURIComponent(run.timestamp)}/resume?backend=${encodeURIComponent(run.backend || 'claude')}`,
-      { method: 'POST' }
-    );
+    await callRunApi(run.backend || 'claude', {
+      label: 'Resume',
+      method: 'POST',
+      path: `/api/runs/${encodeURIComponent(run.timestamp)}/resume?backend=${encodeURIComponent(run.backend || 'claude')}`,
+    });
   });
   return card;
 }
@@ -772,7 +1088,9 @@ function buildGemCard(gem, context) {
   rankRow.className = 'gem-rank-row';
   const rankLabel = context === 'findings'
     ? `#${padRank(gem.rank)}`
-    : (gem.run_ts || gem.best_run || '');
+    : context === 'review'
+      ? reviewRankLabel(gem)
+      : (gem.run_ts || gem.best_run || '');
   const noteDot = gem.has_notepad
     ? `<span class="has-notes-dot" title="You have notes on this gem" aria-label="Has notes"></span>`
     : '';
@@ -798,10 +1116,17 @@ function buildGemCard(gem, context) {
   tags.className = 'gem-tags';
   const verdict = gem.verdict || 'KEEP';
   tags.appendChild(makeTag(verdict, `verdict-${verdict}`));
+  if (context === 'review') {
+    const rs = reviewStatus(gem);
+    tags.appendChild(makeTag(rs, `status-${rs}`));
+  }
   if (gem.tier)      tags.appendChild(makeTag(gem.tier));
   if (gem.flavor)    tags.appendChild(makeTag(gem.flavor));
   if (gem.ecosystem) tags.appendChild(makeTag(gem.ecosystem));
   if (gem.language && gem.language !== 'en') tags.appendChild(makeTag(gem.language, 'lang'));
+  if (context === 'review' && gem.seen_count > 1) {
+    tags.appendChild(makeTag(`seen ${gem.seen_count}x`, 'seen'));
+  }
   // bucket views show when the gem was added to that bucket
   if (context !== 'findings' && gem.status_changed_at) {
     tags.appendChild(makeTag(relativeTime(gem.status_changed_at), `status-${gem.status || ''}`));
@@ -810,6 +1135,13 @@ function buildGemCard(gem, context) {
 
   card.addEventListener('click', () => selectGemFromCard(card));
   return card;
+}
+
+function reviewRankLabel(gem) {
+  const status = reviewStatus(gem);
+  const run = gem.last_seen || gem.best_run || gem.run_ts || '';
+  if (status === 'untriaged') return run ? `untriaged · ${run}` : 'untriaged';
+  return run ? `${status} · ${run}` : status;
 }
 
 function makeTag(text, extraClass = '') {
@@ -981,6 +1313,8 @@ async function moveGem(sourceKey, status) {
     //   bucket tabs → reload that bucket
     if (state.mode === 'ideas') {
       await loadIdeas();
+    } else if (state.view === 'review') {
+      await loadReviewInbox({ activeSourceKey: sourceKey });
     } else if (state.view === 'findings' && state.currentRun) {
       const run = await api(`/api/runs/${state.currentRun.timestamp}`);
       state.currentRun = run;
@@ -1661,8 +1995,14 @@ function setMode(mode) {
     // Restore the hunts view we were on. If currentRun is still loaded,
     // re-render its list; otherwise rely on initial loadRuns.
     $('#ideas-count').textContent = '';
-    if (state.currentRun) {
+    if (state.view === 'review') {
+      loadReviewInbox({
+        activeSourceKey: state.currentGem?.source_key || null,
+      });
+    } else if (state.view === 'findings' && state.currentRun) {
       renderGemList(state.currentRun.gems || [], { context: 'findings' });
+    } else if (state.view === 'shortlist' || state.view === 'approved' || state.view === 'rejected') {
+      loadBucket(state.view);
     }
     if (state.currentGem) renderDetail();
     else renderEmptyDetail();
@@ -1674,6 +2014,7 @@ function setMode(mode) {
 function setView(view) {
   if (!VIEWS.includes(view)) return;
   state.view = view;
+  document.body.dataset.view = view;
   for (const v of VIEWS) {
     const btn = $(`#${v}-btn`);
     if (btn) btn.classList.toggle('active', v === view);
@@ -1840,6 +2181,163 @@ async function loadBucket(bucket) {
 const modal = $('#new-run-modal');
 const newRunBtn = $('#new-run-btn');
 
+// ─── model picker (Step 2.2) ──────────────────────────
+//
+// Three role selects (orchestrator / scouts / synthesis) populated from
+// /api/model-options at startup. Preset chips above the selects act as
+// shortcuts — clicking one writes its model trio into the three selects.
+// Backend choice filters the option lists (Claude IDs when backend=claude,
+// Codex IDs when backend=codex); selecting an incompatible option re-snaps
+// the picker to that backend's preset default. Last-used trio per backend
+// persists in localStorage so the modal opens with the previous choice.
+const MODEL_REGISTRY_KEY = 'repo-hunter:models:v1';
+const modelPicker = {
+  registry: null,                 // { options, roles, presets } from server
+  loaded:   false,
+  selects:  null,                 // { orchestrator, scouts, synthesis }
+  // applyingPreset / applyingBackend guard re-entrant change handlers when
+  // we update the selects programmatically (preset click, backend swap).
+  _bulk: false,
+};
+
+async function loadModelRegistry() {
+  if (modelPicker.loaded && modelPicker.registry) return modelPicker.registry;
+  try {
+    const data = await api('/api/model-options');
+    modelPicker.registry = data;
+    modelPicker.loaded = true;
+    return data;
+  } catch (e) {
+    console.warn('model registry fetch failed:', e);
+    return null;
+  }
+}
+
+function loadPersistedPicker(backend) {
+  try {
+    const raw = localStorage.getItem(MODEL_REGISTRY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.[backend] || null;
+  } catch {
+    return null;
+  }
+}
+
+function persistPicker(backend, trio) {
+  try {
+    const raw = localStorage.getItem(MODEL_REGISTRY_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed[backend] = trio;
+    localStorage.setItem(MODEL_REGISTRY_KEY, JSON.stringify(parsed));
+  } catch {}
+}
+
+function currentBackendInModal() {
+  return modal.querySelector('input[name="backend"]:checked')?.value || 'codex';
+}
+
+function currentPresetInModal() {
+  return modal.querySelector('input[name="preset"]:checked')?.value || 'balanced';
+}
+
+// Read the picker's current trio out of the three selects.
+function readPickerTrio() {
+  const o = $('#model-orchestrator')?.value || '';
+  const s = $('#model-scouts')?.value || '';
+  const y = $('#model-synthesis')?.value || '';
+  return { orchestrator: o, scouts: s, synthesis: y };
+}
+
+// Repopulate one select with the options allowed for (backend, role).
+// Highlights the currently-selected ID if it's still valid; otherwise
+// snaps to the requested fallback (preset default).
+function rebuildRoleSelect(role, backend, selectedId, fallbackId) {
+  const reg = modelPicker.registry;
+  if (!reg) return;
+  const sel = modelPicker.selects?.[role];
+  if (!sel) return;
+  const allowed = reg.roles?.[backend]?.[role] || [];
+  // If the currently picked ID is allowed for this backend keep it;
+  // otherwise the fallback (preset default) wins.
+  const useId = allowed.includes(selectedId) ? selectedId
+              : allowed.includes(fallbackId) ? fallbackId
+              : (allowed[0] || '');
+  sel.innerHTML = '';
+  for (const id of allowed) {
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = reg.options?.[id]?.label || id;
+    if (id === useId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+// Repopulate all three selects for the active backend. `desiredTrio` is
+// the trio we'd like to keep visible (last user pick / persisted pick);
+// individual IDs that aren't allowed for this backend fall through to
+// the preset's default for that role.
+function applyBackendToPicker(backend, desiredTrio = null) {
+  const reg = modelPicker.registry;
+  if (!reg) return;
+  const preset = currentPresetInModal();
+  const presetDefaults = reg.presets?.[backend]?.[preset] || reg.presets?.[backend]?.balanced || {};
+  const want = desiredTrio || readPickerTrio();
+  modelPicker._bulk = true;
+  rebuildRoleSelect('orchestrator', backend, want.orchestrator, presetDefaults.orchestrator);
+  rebuildRoleSelect('scouts',       backend, want.scouts,       presetDefaults.scouts);
+  rebuildRoleSelect('synthesis',    backend, want.synthesis,    presetDefaults.synthesis);
+  modelPicker._bulk = false;
+}
+
+// Click on a preset chip — write the chip's model trio into the selects.
+// The chips also drive budget defaults server-side via the `preset` field.
+function applyPresetToPicker(preset) {
+  const reg = modelPicker.registry;
+  if (!reg) return;
+  const backend = currentBackendInModal();
+  const trio = reg.presets?.[backend]?.[preset];
+  if (!trio) return;
+  applyBackendToPicker(backend, trio);
+}
+
+async function initModelPicker() {
+  modelPicker.selects = {
+    orchestrator: $('#model-orchestrator'),
+    scouts:       $('#model-scouts'),
+    synthesis:    $('#model-synthesis'),
+  };
+  if (!modelPicker.selects.orchestrator) return;
+  const reg = await loadModelRegistry();
+  if (!reg) return;
+  // Initial fill: persisted trio for the currently active backend wins;
+  // otherwise the preset default for that backend.
+  const backend = currentBackendInModal();
+  const persisted = loadPersistedPicker(backend);
+  applyBackendToPicker(backend, persisted);
+
+  // Preset radio change → populate the selects with that preset's trio.
+  for (const radio of modal.querySelectorAll('input[name="preset"]')) {
+    radio.addEventListener('change', () => applyPresetToPicker(radio.value));
+  }
+  // Backend radio change → swap option lists; prefer the persisted trio
+  // for the new backend if one exists.
+  for (const radio of modal.querySelectorAll('input[name="backend"]')) {
+    radio.addEventListener('change', () => {
+      const newBackend = radio.value;
+      const newPersisted = loadPersistedPicker(newBackend);
+      applyBackendToPicker(newBackend, newPersisted);
+    });
+  }
+  // Persist any manual change to the selects.
+  for (const [role, sel] of Object.entries(modelPicker.selects)) {
+    sel.addEventListener('change', () => {
+      if (modelPicker._bulk) return;
+      persistPicker(currentBackendInModal(), readPickerTrio());
+    });
+  }
+}
+
 // Live-progress panels — one per backend in flight. The wrapper itself
 // is hidden when neither child is visible, so the page's main area
 // keeps its full height at idle.
@@ -1854,6 +2352,7 @@ const runPanelEls = (() => {
       logWrap:     el.querySelector('.run-log-wrap'),
       rejoin:      el.querySelector('.run-log-rejoin'),
       layerToggle: el.querySelector('.log-layer-toggle'),
+      densityToggle: el.querySelector('.run-panel-density-toggle'),
       find:        el.querySelector('.run-log-find'),
       findInput:   el.querySelector('.run-log-find-input'),
       findCount:   el.querySelector('.run-log-find-count'),
@@ -1945,6 +2444,13 @@ function emptyPanelState() {
     cost: null,
     completionPayload: null, // { code, signal, durationMs, status }
     closerDismissed: false,
+    // Watermark of how many events from the server's per-run buffer this
+    // panel has already accepted via handleStreamEvent. Used by reconcile to
+    // decide whether the panel is genuinely behind the server (rebuild
+    // warranted) vs. just visually denser due to clustering/folding
+    // (no-op). DOM-row counts are unreliable here because rows fold,
+    // group, and merge — the event count is authoritative.
+    renderedEventCount: 0,
     // Session 3 — candidates buffered per panel for the chip strip
     // (feature 2) and copy-summary (feature 8). One entry per CANDIDATE
     // event, in arrival order. Each row is { repo, headline, confidence,
@@ -1960,6 +2466,34 @@ function emptyPanelState() {
     errors: [],
     dismissedErrors: new Set(),
     recentEvents: [],       // meaningful event chips above the log, newest last
+    // ─── Session 4 / Step 2.1 — captain's dials ──────────────────────────
+    //
+    // costSamples is a sliding window of recent `result` event cost values
+    // used to compute "$/min" spend velocity. Each entry is { ts, cost }
+    // where cost is the cumulative usd total at that sample, not the delta.
+    // We trim entries older than 60s on every read so velocity reflects
+    // the LAST minute, not the lifetime average.
+    costSamples: [],
+    // Budget snapshot from /api/runs/current (server's BudgetTracker.snapshot()).
+    // Shape: { hard_cap_usd, scout_budget_usd, synth_budget_usd, total_spent_usd, ... }.
+    // Drives the cap-progress vital bar. Falls back to a $10 floor when the
+    // server hasn't reported one yet (e.g. early in the start handshake).
+    budget: null,
+    // Per-phase analytics — sourced from phaseHistory entries. We add
+    // `started` rows to phaseHistory on PHASE start events so the ribbon
+    // can compute elapsed for the *active* phase. perPhaseStats keeps the
+    // small derived per-phase counts (events seen, errors raised) outside
+    // phaseHistory itself.
+    perPhaseStats: new Map(),
+    // GitHub rate-limit signal (proactive — polled from the server, not
+    // mined out of the log after exhaustion). { search: { remaining,
+    // limit, reset }, fetchedAt }. null until the first poll lands.
+    ghRateLimit: null,
+    // ETA range from the runs table for this backend (currently grouped
+    // by backend only; "depth" not yet stored in the runs schema, so it's
+    // an undermatch — sample badge surfaces N so the user can read it
+    // as confidence). { p25Ms, p75Ms, sampleN } | null.
+    eta: null,
   };
 }
 
@@ -1987,12 +2521,48 @@ function openModal() {
   // session — it's a fresh hunt, not a continuation.
   const topic = $('#topic');
   if (topic) topic.value = '';
+  // Re-apply persisted picker state for the currently selected backend so
+  // a user who edited the picker in a previous open sees that trio again.
+  if (modelPicker.registry) {
+    const b = currentBackendInModal();
+    applyBackendToPicker(b, loadPersistedPicker(b));
+  }
   setTimeout(() => topic?.focus(), 50);
 }
 function closeModal() {
   promptPicker.close();
+  clearNewRunNotice();
   if (typeof modal.close === 'function') modal.close();
   else modal.removeAttribute('open');
+}
+
+// New-run notice — shows the server's real rejection reason inline in
+// the modal when /api/runs/new fails (no panel mounted to host the
+// standard in-panel API notice).
+function clearNewRunNotice() {
+  const el = document.getElementById('new-run-notice');
+  if (!el) return;
+  el.innerHTML = '';
+  el.hidden = true;
+}
+function showNewRunNotice(err, backend) {
+  const el = document.getElementById('new-run-notice');
+  if (!el) return;
+  const title = `Could not start hunt${err?.status ? ` · ${err.status}` : ''}`;
+  const what = err?.serverMessage || err?.message || 'The server rejected the request.';
+  const hint = inferApiHint(err, 'Start');
+  el.innerHTML = `
+    <div class="modal-notice-title">${escapeHtml(title)}</div>
+    <div class="modal-notice-body">${escapeHtml(what)}</div>
+    ${hint ? `<div class="modal-notice-hint">${escapeHtml(hint)}</div>` : ''}
+  `;
+  el.hidden = false;
+  // Long forms scroll the modal body — make sure the rejection notice
+  // actually lands in view, not silently below the fold.
+  el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  // Surface a console breadcrumb keyed to the backend so dev debugging has a
+  // jump point even when the user just dismisses the modal afterward.
+  console.warn(`[start ${backend}] rejected:`, err);
 }
 
 newRunBtn.addEventListener('click', openModal);
@@ -2325,13 +2895,18 @@ const promptPicker = (() => {
 $('#new-run-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const topic   = $('#topic').value.trim();
-  const backend = modal.querySelector('input[name="backend"]:checked')?.value || 'claude';
+  const backend = modal.querySelector('input[name="backend"]:checked')?.value || 'codex';
   const depth   = modal.querySelector('input[name="depth"]:checked')?.value;
   const preset  = modal.querySelector('input[name="preset"]:checked')?.value;
+  const models  = readPickerTrio();
   const saveTopic = $('#topic-save')?.checked;
   const submit  = $('#new-run-submit');
   submit.disabled = true;
   submit.textContent = 'starting…';
+  // Persist the user's trio for this backend so the next modal-open
+  // remembers their last choice. The server is still the authority for
+  // validation — invalid trios fall back to the preset default there.
+  persistPicker(backend, models);
   // Fire-and-forget save-the-prompt before launching the hunt. Server
   // dedupes by exact body and bumps the existing entry to the top,
   // so the picker's order is "most recently used first" without any
@@ -2344,19 +2919,29 @@ $('#new-run-form').addEventListener('submit', async (e) => {
       body: JSON.stringify({ prompt: topic, source: 'user' }),
     }).catch((err) => console.warn('prompt auto-save failed:', err));
   }
+  clearNewRunNotice();
   try {
-    const res = await fetch('/api/runs/new', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ topic, depth, preset, backend }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      alert(err.error || `failed: ${res.status}`);
+    let data;
+    try {
+      data = await api('/api/runs/new', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic, depth, preset, backend, models }),
+      });
+    } catch (err) {
+      // No panel exists yet to surface the error — render the message
+      // inside the modal so the user can read the actual reason
+      // ("topic is required", "another hunt is already running", etc.)
+      // and fix the form without losing what they typed.
+      showNewRunNotice(err, backend);
       return;
     }
     closeModal();
-    showRunPanel(backend, { config: { topic: topic || 'skills-hunt', depth, preset, backend } });
+    showRunPanel(data.backend || backend, {
+      config: data.config || { topic: topic || 'skills-hunt', depth, preset, backend, models },
+      runId: data.runId || null,
+      startedAt: data.startedAt || null,
+    });
   } finally {
     submit.disabled = false;
     submit.textContent = 'start hunt';
@@ -2391,6 +2976,41 @@ function setLogLayer(backend, layer, opts = {}) {
     try { localStorage.setItem(LOG_LAYER_KEY_PREFIX + backend, layer); } catch {}
   }
   applyLogSearch(backend, { preserveIndex: true, scroll: false });
+}
+
+// ─── Step 2.1 — typographic density toggle ───────────────────
+//
+// Separate from setLogLayer. Two states only: comfortable (12px/1.5,
+// today's default) and compact (10px/1.3). The toggle drives a
+// data-density attribute on .run-log; CSS at viewer/style.css does the
+// actual typography swap so this stays a class flip, not a re-render.
+//
+// Per-backend localStorage so a user who likes compact for the noisier
+// Codex stream and comfortable for Claude can keep both.
+const LOG_DENSITY_KEY_PREFIX = 'repo-hunter:log-density:';
+const VALID_DENSITIES = new Set(['comfortable', 'compact']);
+function readSavedLogDensity(backend, fallback = 'comfortable') {
+  const def = VALID_DENSITIES.has(fallback) ? fallback : 'comfortable';
+  try {
+    const v = localStorage.getItem(LOG_DENSITY_KEY_PREFIX + backend);
+    return VALID_DENSITIES.has(v) ? v : def;
+  } catch {
+    return def;
+  }
+}
+function setLogDensity(backend, density, opts = {}) {
+  if (!VALID_DENSITIES.has(density)) density = 'comfortable';
+  const els = runPanelEls[backend];
+  if (!els) return;
+  if (els.log) els.log.dataset.density = density;
+  if (els.densityToggle) {
+    for (const btn of els.densityToggle.querySelectorAll('.run-panel-density-btn')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.density === density));
+    }
+  }
+  if (!opts.skipPersist) {
+    try { localStorage.setItem(LOG_DENSITY_KEY_PREFIX + backend, density); } catch {}
+  }
 }
 // Update the rejoin chip's visibility and label. Hidden when at the
 // bottom; visible (with the count) when scrolled away.
@@ -2739,12 +3359,18 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
   els.pause.addEventListener('click', async () => {
     els.pause.disabled = true;
     try {
-      await fetch(`/api/runs/current/pause?backend=${encodeURIComponent(backend)}`, { method: 'POST' });
+      const r = await callRunApi(backend, {
+        label: 'Pause',
+        method: 'POST',
+        path: `/api/runs/current/pause?backend=${encodeURIComponent(backend)}`,
+      });
+      // Re-enable on failure so the user can try again. On success, the
+      // SSE done/paused event will re-render the bar with the resume
+      // button visible instead.
+      if (!r.ok) els.pause.disabled = false;
     } catch (e) {
+      els.pause.disabled = false;
       console.error('pause failed:', e);
-    } finally {
-      // Re-enabled when state changes back to running (resume) or the panel
-      // re-renders. Don't flip back here; SSE done event will handle it.
     }
   });
   els.resume.addEventListener('click', async () => {
@@ -2752,15 +3378,12 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
     if (!st?.runId) return;
     els.resume.disabled = true;
     try {
-      const res = await fetch(
-        `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
-        { method: 'POST' }
-      );
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        alert(`Could not resume: ${body.error || res.status}`);
-      }
       // Successful resume becomes a brand new run via SSE 'start' event.
+      await callRunApi(backend, {
+        label: 'Resume',
+        method: 'POST',
+        path: `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
+      });
     } finally {
       els.resume.disabled = false;
     }
@@ -2823,6 +3446,17 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
   }
   // Apply the saved layer (or default 'balance') on init.
   setLogLayer(backend, readSavedLogLayer(backend), { skipPersist: true });
+
+  // ── typographic density toggle (Step 2.1) ──
+  const densityBtns = els.densityToggle?.querySelectorAll('.run-panel-density-btn') || [];
+  for (const btn of densityBtns) {
+    btn.addEventListener('click', () => {
+      const density = btn.dataset.density;
+      if (!density) return;
+      setLogDensity(backend, density);
+    });
+  }
+  setLogDensity(backend, readSavedLogDensity(backend), { skipPersist: true });
 
   // ── scroll-rejoin chip (Session 2 feature 12) ──
   // The log is auto-scroll-pinned only when the user is at the bottom;
@@ -3157,7 +3791,7 @@ function narrationFor(ev) {
   const p = ev.payload || {};
   switch (ev.type) {
     case 'launch':
-      return `launching${p.model ? ` · ${p.model}` : ''}`;
+      return `launching ${backendDisplayName(p.backend)}${p.model ? ` · ${p.model}` : ''}`;
     case 'init':
       return `init${p.session ? ` · session ${p.session}` : ''}${p.model ? ` · ${p.model}` : ''}`;
     case 'phase':
@@ -4011,9 +4645,20 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   runPanelState[backend] = st;
 
   els.root.hidden = false;
-  els.root.classList.remove('collapsed');
+  // Mobile (≤800px): start collapsed so the panel doesn't eat the screen
+  // on first paint. The user taps "expand" to reveal the log when they
+  // actually want it. Desktop keeps the existing behavior (always opens
+  // expanded on a fresh run).
+  const isMobile = typeof window.matchMedia === 'function'
+    && window.matchMedia('(max-width: 800px)').matches;
+  if (isMobile) {
+    els.root.classList.add('collapsed');
+    els.toggle.textContent = 'expand';
+  } else {
+    els.root.classList.remove('collapsed');
+    els.toggle.textContent = 'collapse';
+  }
   els.root.dataset.mode = mode;
-  els.toggle.textContent = 'collapse';
   els.log.innerHTML = '';
   // Reset Session 3 surfaces so a fresh run starts with no leftover chips
   // or error cards from a previous panel state.
@@ -4033,6 +4678,7 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   setLogLayer(backend, readSavedLogLayer(backend, defaultLayer), { skipPersist: true });
   els.closer.hidden = true;
   closeStopConfirm(backend);
+  cancelStopUndo(backend);
   // Live vs historical chrome visibility: historical runs render from disk,
   // so heartbeat / scouts / pause make no sense. Hide the live-only bits.
   els.statusRow.hidden = (mode === 'historical');
@@ -4046,6 +4692,14 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   renderPhaseSummary(backend);
   renderStatusRow(backend);
   syncRunPanelsWrapVisibility();
+  // Step 2.1 — kick off the per-(backend,depth) ETA + a fresh GH rate-limit
+  // poll the moment a live run mounts. ETA is a one-shot fetch; the GH
+  // poll continues on its own 30s interval. Both are best-effort and
+  // silent on failure.
+  if (mode === 'live') {
+    fetchEtaForPanel(backend);
+    refreshGhRateLimit();
+  }
 }
 
 function hideRunPanel(backend) {
@@ -4083,8 +4737,14 @@ function renderPanelHeader(backend) {
   // Drop placeholder '?' values — they pollute historical headers where
   // depth/preset weren't recorded. Keep real values, drop sentinels.
   const realOrEmpty = (v) => (v && v !== '?' ? v : '');
+  // Phase-aware model label. The orchestrator model fronts the meta line
+  // while scouts are running; once the server fires the `synth_start`
+  // notice, st.phaseSlot flips to 'synthesis' and the synth model takes
+  // over — diagnostic value, lets the user confirm "synthesis is on Opus."
+  const modelLabel = activeRoleModelLabel(cfg, st);
   const segs = [
-    cfg.backend || backend,
+    backendDisplayName(cfg.backend || backend),
+    modelLabel,
     realOrEmpty(cfg.depth),
     realOrEmpty(cfg.preset),
     time ? `started ${time}` : '',
@@ -4092,6 +4752,31 @@ function renderPanelHeader(backend) {
   els.meta.innerHTML = segs
     .map((s, i) => (i ? '<span class="meta-divider">·</span>' : '') + escapeHtml(s))
     .join('');
+}
+
+// Picker IDs are stable across server + client; the human label is only
+// stored on the server registry (loaded into modelPicker.registry by
+// initModelPicker). When the registry isn't loaded yet (historical run
+// loaded before the panel ever opened the new-run modal), fall back to
+// the raw picker ID.
+function modelLabelFor(pickerId) {
+  if (!pickerId) return '';
+  return modelPicker.registry?.options?.[pickerId]?.label || pickerId;
+}
+
+// Compose the active phase's model chip: "scouts: Sonnet 4.6" while the
+// orchestrator/scouts are running, "synthesis: Opus 4.7" once synth has
+// started. Falls back to the legacy single `cfg.model` field for
+// historical runs that don't carry per-role IDs.
+function activeRoleModelLabel(cfg, st) {
+  const models = cfg?.models || null;
+  if (!models) {
+    return cfg?.model && cfg.model !== '?' ? cfg.model : '';
+  }
+  if (st?.phaseSlot === 'synthesis') {
+    return `synthesis: ${modelLabelFor(models.synthesis)}`;
+  }
+  return `scouts: ${modelLabelFor(models.scouts)}`;
 }
 
 function firstPhraseOf(text, maxLen) {
@@ -4237,6 +4922,24 @@ const ERROR_TRANSLATIONS = [
     cause: 'The scout produced malformed JSON or a partial response.',
     impact: 'That scout output is skipped. Other scouts can still continue.',
     next: 'No action needed unless this repeats across many scouts.',
+    actions: ['view-raw'],
+  },
+  {
+    re: /nul byte found|NUL byte|command included NUL byte|CreateProcess.*Rejected/i,
+    title: 'Codex rejected one shell command',
+    what: 'A Codex subagent tried to run a command containing an invisible NUL character, so Codex blocked that single command.',
+    cause: 'This is usually a malformed generated command or copied binary-ish text inside a scout, not a Repo Hunter state failure.',
+    impact: 'Checkpointed scouts and candidates remain saved. If the run keeps logging activity, it has recovered and can continue.',
+    next: 'Let the run continue. Only resume or restart if the panel goes quiet and the process stops.',
+    actions: ['view-raw'],
+  },
+  {
+    re: /agent thread limit reached|collab spawn failed/i,
+    title: 'Codex skipped an extra scout',
+    what: 'Codex hit its local child-agent limit while trying to launch more parallel scouts.',
+    cause: 'The run asked for more simultaneous Codex subagents than the local session would allow.',
+    impact: 'Already-running scouts keep working and saved scout files still count. The run may simply use fewer graph-walkers than planned.',
+    next: 'No action needed unless the run goes quiet or produces too few candidates.',
     actions: ['view-raw'],
   },
   {
@@ -4403,6 +5106,107 @@ function dismissError(backend, sig) {
     return false;
   });
   if (st.errors.length === 0 && els.errorTray) els.errorTray.hidden = true;
+}
+
+// ─── API notice in panel ──────────────────────────────────────────────
+//
+// When a panel-adjacent API call (start, pause, stop, resume) fails, surface
+// the *real* server message — not the bare "400 /api/runs/start" the old
+// alert() showed. The notice reuses the error tray's card chrome so it
+// looks at home next to actual runtime errors, but it's tagged
+// data-kind="api" so styling and dedupe stay separate.
+//
+// inferApiHint encodes the small recovery hints the user needs at a glance:
+// 409 → already running, stop the other first; network → server may be
+// down; 5xx → check the server log. Server-provided messages always win —
+// the hint is the fallback when the response had nothing useful.
+function inferApiHint(err, label) {
+  if (err?.network) return 'Is the viewer server running? Check the terminal it was launched from.';
+  const status = err?.status;
+  if (status === 409) return 'A conflicting run may already be in flight — stop it first, then try again.';
+  if (status === 401 || status === 403) return 'Check the viewer credentials, or restart the server with the right env.';
+  if (status === 404) return 'The endpoint or run id wasn\'t found by the server.';
+  if (status >= 500) return 'Server error — check the viewer\'s terminal log for the stack trace.';
+  if (status === 400) return `Re-check the request — the server rejected the ${label.toLowerCase()} payload.`;
+  return null;
+}
+
+function pushApiNoticeIntoPanel(backend, { label, err }) {
+  const els = runPanelEls[backend];
+  if (!els || !els.errorTray) {
+    // No panel mounted (e.g., start failed before any panel could show).
+    // Caller should already have a modal-level fallback for these — but
+    // keep a console breadcrumb so we never swallow the error silently.
+    console.error(`[api ${label}] no panel to surface error:`, err);
+    return;
+  }
+  const status = err?.status;
+  const path = err?.path || '';
+  const serverMsg = err?.serverMessage || '';
+  const title = `${label} failed${status ? ` · ${status}` : ''}`;
+  const what = serverMsg || err?.message || `The ${label.toLowerCase()} request did not complete.`;
+  const hint = inferApiHint(err, label);
+
+  const card = document.createElement('div');
+  card.className = 'error-card';
+  card.dataset.kind = 'api';
+
+  const head = document.createElement('div');
+  head.className = 'error-card-head';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'error-card-title';
+  titleEl.textContent = title;
+  head.appendChild(titleEl);
+  const time = document.createElement('span');
+  time.className = 'error-card-time';
+  time.textContent = formatStampHHMM(Date.now());
+  head.appendChild(time);
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'error-card-dismiss';
+  dismiss.setAttribute('aria-label', 'Dismiss');
+  dismiss.title = 'Dismiss this notice';
+  dismiss.textContent = '×';
+  dismiss.addEventListener('click', () => {
+    card.remove();
+    // Hide the tray again when this was the only API notice and there
+    // are no real runtime error cards either.
+    if (els.errorTray && !els.errorTray.children.length) els.errorTray.hidden = true;
+  });
+  head.appendChild(dismiss);
+  card.appendChild(head);
+
+  const body = document.createElement('div');
+  body.className = 'error-card-body';
+  card.appendChild(body);
+  appendErrorSection(body, 'What happened', what);
+  if (path) appendErrorSection(body, 'Endpoint', path);
+  if (hint) appendErrorSection(body, 'Next', hint);
+
+  els.errorTray.appendChild(card);
+  els.errorTray.hidden = false;
+  // Scroll the new card into view inside the tray so it's not silently
+  // off-screen below a stack of older errors.
+  card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// Wrap a fetch() for a control-button API call (start, pause, stop,
+// resume, delete). Surfaces real server errors in the panel — no more
+// bare alert() / generic 400 toast — and returns { ok, data } so the
+// caller can branch on success without writing its own try/catch.
+async function callRunApi(backend, { label, method = 'POST', path, body = null }) {
+  const opts = { method };
+  if (body != null) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = typeof body === 'string' ? body : JSON.stringify(body);
+  }
+  try {
+    const data = await api(path, opts);
+    return { ok: true, data };
+  } catch (err) {
+    pushApiNoticeIntoPanel(backend, { label, err });
+    return { ok: false, err };
+  }
 }
 
 // Tiny clipboard helper used by error-tray actions and copy buttons.
@@ -4746,8 +5550,10 @@ async function navigateToCandidate(backend, ev) {
 
 // renderPhaseRibbon paints the named-phases strip from canonical state.
 // Each phase is in one of three states: future (dim, dotted), active
-// (filled), done (checked). No percentages or ETAs — wall-clock duration
-// is uncorrelated with completion in an agent swarm.
+// (filled), done (checked). Step 2.1 adds a per-phase elapsed badge:
+// for `done` phases it's the wall-clock between started and done; for
+// the `active` phase it's a live running counter. `title` carries the
+// hover-expansion details (events/errors when we have them).
 function renderPhaseRibbon(backend) {
   const els = runPanelEls[backend];
   const st = runPanelState[backend];
@@ -4756,17 +5562,49 @@ function renderPhaseRibbon(backend) {
   // five-step strip would mostly be future-state and feel misleading.
   const order = phaseOrderForState(st);
 
+  const startedAtFor = (phase) =>
+    (st.phaseHistory || []).find((e) => e.phase === phase && e.status === 'started')?.ts;
+  const doneAtFor = (phase) =>
+    (st.phaseHistory || []).find((e) => e.phase === phase && e.status === 'done')?.ts;
   const completed = new Set(
     (st.phaseHistory || []).filter((e) => e.status === 'done').map((e) => e.phase)
   );
+  const now = Date.now();
   const html = [];
   order.forEach((phase, i) => {
     let state = 'future';
     if (completed.has(phase)) state = 'done';
     else if (st.phase === phase) state = 'active';
     if (i) html.push(`<span class="ribbon-arrow">›</span>`);
+    let elapsedHtml = '';
+    let hoverTitle = '';
+    if (state === 'done') {
+      const start = startedAtFor(phase);
+      const done = doneAtFor(phase);
+      if (start && done) {
+        const ms = Date.parse(done) - Date.parse(start);
+        if (Number.isFinite(ms) && ms >= 0) {
+          elapsedHtml = `<span class="ribbon-phase-elapsed">${escapeHtml(formatElapsed(ms))}</span>`;
+          hoverTitle = `${prettyPhaseName(phase)} · ${formatElapsed(ms)} · done`;
+        }
+      }
+    } else if (state === 'active') {
+      const start = startedAtFor(phase);
+      if (start) {
+        const ms = now - Date.parse(start);
+        if (Number.isFinite(ms) && ms >= 0) {
+          elapsedHtml = `<span class="ribbon-phase-elapsed" data-running="true">${escapeHtml(formatElapsed(ms))}</span>`;
+          hoverTitle = `${prettyPhaseName(phase)} · running ${formatElapsed(ms)}`;
+        }
+      } else {
+        hoverTitle = `${prettyPhaseName(phase)} · active`;
+      }
+    } else {
+      hoverTitle = `${prettyPhaseName(phase)} · waiting`;
+    }
+    const titleAttr = hoverTitle ? ` title="${escapeHtml(hoverTitle)}"` : '';
     html.push(
-      `<span class="ribbon-phase" data-state="${state}" role="listitem">${escapeHtml(prettyPhaseName(phase))}</span>`
+      `<span class="ribbon-phase" data-state="${state}" role="listitem"${titleAttr}>${escapeHtml(prettyPhaseName(phase))}${elapsedHtml}</span>`
     );
   });
   els.ribbon.innerHTML = html.join('');
@@ -4795,16 +5633,85 @@ function deriveStatusText(st) {
   return 'Hunt running';
 }
 
+// computeSpendVelocity — returns $/min averaged across the last ~60s of
+// `result` events, or null when we don't have enough samples to project.
+// Uses cumulative-cost deltas (not per-sample deltas) so a single late
+// sample doesn't blip the number; needs at least two samples spanning
+// 10+ seconds before reporting (otherwise we'd extrapolate from one event).
+function computeSpendVelocity(st) {
+  const samples = (st?.costSamples || []).filter(Boolean);
+  if (samples.length < 2) return null;
+  const now = Date.now();
+  const window = samples.filter((s) => now - s.ts < 60_000);
+  if (window.length < 2) return null;
+  const first = window[0];
+  const last = window[window.length - 1];
+  const dt = (last.ts - first.ts) / 1000;
+  if (dt < 10) return null;
+  const dCost = last.cost - first.cost;
+  if (!Number.isFinite(dCost) || dCost < 0) return null;
+  return (dCost / dt) * 60;
+}
+
+// formatEtaRange — render a "4–11 min based on N similar runs" hint from
+// the percentile fields stored on st.eta. Returns null when sample N is
+// too small for a believable interval (we don't want to over-trust two runs).
+function formatEtaRange(eta) {
+  if (!eta || !Number.isFinite(eta.sampleN) || eta.sampleN < 3) return null;
+  if (!Number.isFinite(eta.p25Ms) || !Number.isFinite(eta.p75Ms)) return null;
+  const lo = Math.max(1, Math.round(eta.p25Ms / 60000));
+  const hi = Math.max(lo, Math.round(eta.p75Ms / 60000));
+  return lo === hi ? `~${lo} min` : `${lo}–${hi} min`;
+}
+
 // renderStatusRow paints headline + heartbeat + scouts + vitals.
 function renderStatusRow(backend) {
   const els = runPanelEls[backend];
   const st = runPanelState[backend];
   if (!els || !st) return;
-  els.statusText.textContent = deriveStatusText(st);
+  // Headline + optional ETA suffix (live mode only — historical runs already
+  // know their total duration). The "based on N" badge is the user-visible
+  // sample-size signal asked for in the brief.
+  const headline = deriveStatusText(st);
+  const etaText = (st.mode === 'live' && st.status === 'running')
+    ? formatEtaRange(st.eta) : null;
+  if (etaText) {
+    const badge = ` · ETA ${etaText} (n=${st.eta.sampleN})`;
+    els.statusText.textContent = headline + badge;
+  } else {
+    els.statusText.textContent = headline;
+  }
   if (els.activity) els.activity.textContent = activityTextFor(st);
   renderPhaseSummary(backend);
   // Vitals strip — drawn from canonical sources only.
   const elapsed = st.startedAt ? Date.now() - new Date(st.startedAt).getTime() : 0;
+  // Spend velocity: $/min averaged across the last 60s. Hidden when we
+  // don't yet have enough samples — better than misleading.
+  const velocity = computeSpendVelocity(st);
+  const velocityHtml = (velocity != null)
+    ? `<span class="vital velocity" title="Avg spend across the last 60s"><span class="vital-label">$/min</span><span class="vital-value">$${velocity.toFixed(2)}</span></span>`
+    : '';
+  // Cap progress: cost spent vs hard_cap_usd. Authoritative source is
+  // st.budget (server BudgetTracker), with a fallback to (st.cost / 10) so
+  // the bar still draws something before the first server budget tick.
+  const cap = Number(st.budget?.hard_cap_usd) || null;
+  const spent = Number(st.budget?.total_spent_usd ?? st.cost) || 0;
+  let capHtml = '';
+  if (cap != null && cap > 0) {
+    const pct = Math.min(100, Math.max(0, Math.round((spent / cap) * 100)));
+    const zone = pct >= 95 ? 'critical' : pct >= 80 ? 'warn' : 'ok';
+    capHtml = `<span class="vital cap" data-zone="${zone}" title="Spent $${spent.toFixed(2)} of the $${cap.toFixed(0)} run cap"><span class="vital-label">cap</span><span class="vital-bar" aria-hidden="true"><span class="vital-bar-fill" style="width:${pct}%"></span></span><span class="vital-value">${pct}%</span></span>`;
+  }
+  // GitHub search rate-limit — fetched server-side every 30s; null until
+  // the first poll completes. Display goes amber under 100 and red under 10.
+  const gh = st.ghRateLimit?.search;
+  let ghHtml = '';
+  if (gh && Number.isFinite(gh.remaining) && Number.isFinite(gh.limit)) {
+    const zone = gh.remaining <= 10 ? 'critical' : gh.remaining <= 100 ? 'warn' : 'ok';
+    const resetSec = Math.max(0, (gh.reset * 1000 - Date.now()) / 1000);
+    const resetLabel = resetSec > 60 ? `${Math.ceil(resetSec / 60)} min` : `${Math.ceil(resetSec)}s`;
+    ghHtml = `<span class="vital gh" data-zone="${zone}" title="GitHub search remaining — resets in ${resetLabel}"><span class="vital-label">gh</span><span class="vital-value">${gh.remaining}/${gh.limit}</span></span>`;
+  }
   const vitals = [
     st.scoutsInFlight !== null
       ? `<span class="vital scouts" data-zero="${st.scoutsInFlight === 0}"><span class="vital-label">scouts</span><span class="vital-value">${st.scoutsInFlight}</span></span>`
@@ -4813,6 +5720,9 @@ function renderStatusRow(backend) {
     st.cost != null
       ? `<span class="vital cost"><span class="vital-label">cost</span><span class="vital-value">$${st.cost.toFixed(2)}</span></span>`
       : '',
+    velocityHtml,
+    capHtml,
+    ghHtml,
     `<span class="vital candidates"><span class="vital-label">found</span><span class="vital-value">${st.candidatesCount || 0}</span></span>`,
   ].filter(Boolean).join('');
   els.vitals.innerHTML = vitals;
@@ -4849,8 +5759,77 @@ setInterval(() => {
     if (!st || st.status === 'idle') continue;
     if (runPanelEls[backend].root.hidden) continue;
     renderStatusRow(backend);
+    // The active-phase elapsed badge needs a tick too; renderPhaseRibbon
+    // is cheap (innerHTML on a single ribbon container) and the only path
+    // that picks up the wall-clock delta on the active phase chip.
+    if (st.mode === 'live' && st.status === 'running') {
+      renderPhaseRibbon(backend);
+    }
   }
 }, 1000);
+
+// ─── Step 2.1 — GitHub rate-limit poll & ETA fetch ─────────────
+//
+// Both are proactive surfaces — the panel shouldn't wait until a 403 to
+// know GitHub is running thin, and the captain shouldn't have to guess
+// how long a hunt usually takes for this backend.
+//
+// gh poll: every 30s while ANY backend is running, hit /api/github/rate-limit
+// once and broadcast the answer to all live panels. Both Claude and Codex
+// share the same `gh` CLI / token, so one poll per tick is enough.
+const GH_RATE_LIMIT_POLL_MS = 30_000;
+let ghRateLimitInFlight = false;
+async function refreshGhRateLimit() {
+  if (ghRateLimitInFlight) return;
+  // Only ask the server when there's a live or paused panel that cares.
+  const anyLive = Object.values(runPanelState).some(
+    (st) => st && (st.mode === 'live' || st.mode === 'paused')
+  );
+  if (!anyLive) return;
+  ghRateLimitInFlight = true;
+  try {
+    const data = await api('/api/github/rate-limit');
+    for (const backend of Object.keys(runPanelEls)) {
+      const st = runPanelState[backend];
+      if (!st) continue;
+      st.ghRateLimit = { ...data, fetchedAt: Date.now() };
+      if (!runPanelEls[backend].root.hidden) renderStatusRow(backend);
+    }
+  } catch (e) {
+    // Silent — the absence of the gh vital is itself the failure signal.
+    // We don't want a noisy banner just because gh isn't installed.
+  } finally {
+    ghRateLimitInFlight = false;
+  }
+}
+setInterval(refreshGhRateLimit, GH_RATE_LIMIT_POLL_MS);
+// Kick the first poll a couple of seconds after page load so initial paint
+// stays cheap.
+setTimeout(refreshGhRateLimit, 2_500);
+
+// ETA fetch: one call per (backend, depth) tuple per live run mount. Stored
+// on the panel state and read by renderStatusRow. We deliberately *don't*
+// re-poll — the percentile is computed off historical durations, which
+// don't shift inside a single run window.
+async function fetchEtaForPanel(backend) {
+  const st = runPanelState[backend];
+  if (!st || !st.runId) return;
+  // Skip historical/paused mounts; ETA is only meaningful when the user is
+  // actively waiting for this run to finish.
+  if (st.mode !== 'live') return;
+  const depth = st.config?.depth || '';
+  const query = new URLSearchParams({ backend, depth });
+  try {
+    const data = await api(`/api/eta?${query.toString()}`);
+    if (!data || data.error) return;
+    st.eta = {
+      p25Ms: Number(data.p25_ms) || null,
+      p75Ms: Number(data.p75_ms) || null,
+      sampleN: Number(data.sample_n) || 0,
+    };
+    if (!runPanelEls[backend].root.hidden) renderStatusRow(backend);
+  } catch {}
+}
 
 // Tab title + favicon flip on background completion. Restored to original
 // values when the tab regains focus.
@@ -4902,16 +5881,49 @@ document.addEventListener('visibilitychange', () => {
 
 // ─── stop with consequences ─────────────────────────────
 //
-// Replaces the bare confirm() with an inline panel that names what's saved
-// (kept) and what's lost (in flight). Stop is destructive; that needs to
-// feel weighty without being punitive.
+// Replaces the bare confirm() with in-panel UI. Two shapes, picked by the
+// blast radius of stopping right now:
+//
+//   - Destructive stop (any candidate saved OR any scout still in flight):
+//     a weighted confirm dialog that names what's kept and what's lost,
+//     and asks the user to commit. The user has to mean it.
+//
+//   - Non-destructive stop (nothing saved, nothing in flight): a small
+//     in-panel undo toast with a 5-second countdown. Stop fires when the
+//     timer runs out; click "undo" to cancel. No reason to make the user
+//     confirm a decision with no consequences — but no reason to commit
+//     a no-op stop instantly either, in case the click was a misfire.
+//
+// Both surfaces live inside the panel — no browser confirm(), no full-page
+// modal. The DELETE call to /api/runs/current is the same in both branches.
+async function performStop(backend) {
+  await callRunApi(backend, {
+    label: 'Stop',
+    method: 'DELETE',
+    path: `/api/runs/current?backend=${encodeURIComponent(backend)}`,
+  });
+}
+
 function openStopConfirm(backend) {
   closeStopConfirm(backend);
+  cancelStopUndo(backend);
   const els = runPanelEls[backend];
   const st = runPanelState[backend];
   if (!els || !st) return;
-  const saved = st.candidatesCount || 0;
+  // Belt-and-braces: candidatesCount is incremented on every candidate push,
+  // but if a reconcile briefly resets it before the next push lands, the
+  // chip-strip array is still authoritative. Take the max so the dialog
+  // never under-reports what's already saved.
+  const saved = Math.max(st.candidatesCount || 0, st.candidates?.length || 0);
   const inFlight = st.scoutsInFlight || 0;
+
+  // Non-destructive branch: nothing saved, no scouts to lose. Skip the
+  // modal weight; offer a 5-second undo and fire on timeout.
+  if (!saved && !inFlight) {
+    openStopUndo(backend);
+    return;
+  }
+
   const dialog = document.createElement('div');
   dialog.className = 'stop-confirm';
   dialog.innerHTML = `
@@ -4928,9 +5940,9 @@ function openStopConfirm(backend) {
     </div>
   `;
   dialog.querySelector('.stop-confirm-cancel').addEventListener('click', () => closeStopConfirm(backend));
-  dialog.querySelector('.stop-confirm-go').addEventListener('click', async () => {
+  dialog.querySelector('.stop-confirm-go').addEventListener('click', () => {
     closeStopConfirm(backend);
-    await fetch(`/api/runs/current?backend=${encodeURIComponent(backend)}`, { method: 'DELETE' });
+    performStop(backend);
   });
   els.root.querySelector('.run-panel-bar').appendChild(dialog);
   // Click-outside to dismiss.
@@ -4957,6 +5969,61 @@ function stopConfirmOutsideHandler(e) {
   for (const backend of Object.keys(runPanelEls)) closeStopConfirm(backend);
 }
 
+// ── 5-second undo toast for non-destructive stops ──
+// Lives in the same .run-panel-bar slot as the stop-confirm so the two
+// can't overlap. One timer per backend; cancelStopUndo on bar repaint,
+// new run start, or click of the "undo" button. Auto-fires the actual
+// DELETE when the timer expires.
+const stopUndoTimers = Object.create(null);
+function openStopUndo(backend) {
+  cancelStopUndo(backend);
+  const els = runPanelEls[backend];
+  if (!els) return;
+  const bar = els.root.querySelector('.run-panel-bar');
+  if (!bar) return;
+  const SECONDS = 5;
+  const toast = document.createElement('div');
+  toast.className = 'stop-undo';
+  toast.innerHTML = `
+    <span class="stop-undo-label">Stopping ${escapeHtml(backend)} in <span class="stop-undo-count">${SECONDS}</span>s · nothing saved yet</span>
+    <button type="button" class="ghost stop-undo-go">undo</button>
+    <span class="stop-undo-bar"><span class="stop-undo-bar-fill"></span></span>
+  `;
+  bar.appendChild(toast);
+  toast.querySelector('.stop-undo-go').addEventListener('click', () => cancelStopUndo(backend));
+
+  let remaining = SECONDS;
+  const countEl = toast.querySelector('.stop-undo-count');
+  // Drive the fill via a CSS transition triggered next-frame, so the
+  // animation runs over the full SECONDS window without a JS step-loop.
+  requestAnimationFrame(() => {
+    const fill = toast.querySelector('.stop-undo-bar-fill');
+    if (fill) {
+      fill.style.transition = `width ${SECONDS}s linear`;
+      fill.style.width = '0%';
+    }
+  });
+  const tick = setInterval(() => {
+    remaining -= 1;
+    if (countEl) countEl.textContent = String(Math.max(remaining, 0));
+  }, 1000);
+  const fire = setTimeout(() => {
+    clearInterval(tick);
+    cancelStopUndo(backend, { skipCleanup: true });
+    toast.remove();
+    performStop(backend);
+  }, SECONDS * 1000);
+  stopUndoTimers[backend] = { tick, fire, toast };
+}
+function cancelStopUndo(backend, { skipCleanup = false } = {}) {
+  const handle = stopUndoTimers[backend];
+  if (!handle) return;
+  if (handle.tick) clearInterval(handle.tick);
+  if (handle.fire) clearTimeout(handle.fire);
+  if (!skipCleanup && handle.toast?.parentElement) handle.toast.remove();
+  delete stopUndoTimers[backend];
+}
+
 // ─── closer card (post-completion, in-panel) ────────────
 //
 // Renders inside the panel after the run finishes. Drawn from canonical
@@ -4977,7 +6044,8 @@ function renderCloserCard(backend) {
   };
   const title = titleByStatus[status] || 'Hunt finished';
   const stats = [];
-  const cands = st.candidatesCount || 0;
+  // Same belt-and-braces as the stop dialog — never under-report finds.
+  const cands = Math.max(st.candidatesCount || 0, st.candidates?.length || 0);
   if (cands)             stats.push(`<span class="closer-stat"><span class="closer-stat-value">${cands}</span> candidate${cands === 1 ? '' : 's'}</span>`);
   if (st.keptCount)      stats.push(`<span class="closer-stat"><span class="closer-stat-value">${st.keptCount}</span> kept</span>`);
   if (st.rejectedCount)  stats.push(`<span class="closer-stat"><span class="closer-stat-value">${st.rejectedCount}</span> rejected</span>`);
@@ -5017,10 +6085,11 @@ function renderCloserCard(backend) {
   });
   els.closer.querySelector('.closer-resume')?.addEventListener('click', async () => {
     if (!st.runId) return;
-    await fetch(
-      `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
-      { method: 'POST' }
-    );
+    await callRunApi(backend, {
+      label: 'Resume',
+      method: 'POST',
+      path: `/api/runs/${encodeURIComponent(st.runId)}/resume?backend=${encodeURIComponent(backend)}`,
+    });
   });
 }
 
@@ -5186,6 +6255,12 @@ function handleStreamEvent(backend, ev) {
       rowEl: null,
       ts: ev.ts,
     });
+    // Keep candidatesCount in lockstep with candidates.length during the
+    // live stream. The reconcile poller overrides this from the server's
+    // authoritative count (server-side state.json); between polls, the
+    // SSE push is the truth — without this increment, the stop dialog and
+    // closer card would show "0 found" up to 5s after a candidate landed.
+    st.candidatesCount = st.candidates.length;
     if (scout) {
       st.findsByScout.set(scout, (st.findsByScout.get(scout) || 0) + 1);
     }
@@ -5197,14 +6272,35 @@ function handleStreamEvent(backend, ev) {
     // don't go through the stderr path.
     pushErrorIntoTray(backend, ev);
   } else if (ev.type === 'phase') {
-    if (ev.payload?.status === 'started') st.phase = ev.payload.phase;
+    // Capture both `started` AND `done` entries on the client so the
+    // ribbon can compute elapsed time for the *active* phase (step 2.1).
+    // Before this we only stored `done` entries — fine for the closer's
+    // phase-timing breakdown but not enough for live per-phase elapsed.
+    if (ev.payload?.status === 'started') {
+      st.phase = ev.payload.phase;
+      st.phaseHistory = [
+        ...(st.phaseHistory || []),
+        { phase: ev.payload.phase, status: 'started', ts: ev.ts },
+      ];
+    }
     if (ev.payload?.status === 'done') {
-      st.phaseHistory = [...(st.phaseHistory || []), { phase: ev.payload.phase, status: 'done', ts: ev.ts }];
+      st.phaseHistory = [
+        ...(st.phaseHistory || []),
+        { phase: ev.payload.phase, status: 'done', ts: ev.ts },
+      ];
     }
     renderPhaseRibbon(backend);
     renderPhaseSummary(backend);
   } else if (ev.type === 'result') {
-    if (ev.payload?.cost_usd != null) st.cost = ev.payload.cost_usd;
+    if (ev.payload?.cost_usd != null) {
+      st.cost = ev.payload.cost_usd;
+      // Append to the velocity window. We keep cumulative cost (not delta)
+      // and trim entries older than 60s on read — the delta between the
+      // newest and oldest sample in the window gives $/min directly.
+      const now = Date.now();
+      st.costSamples = (st.costSamples || []).filter((s) => now - s.ts < 65_000);
+      st.costSamples.push({ ts: now, cost: Number(st.cost) || 0 });
+    }
   } else if (ev.type === 'launch') {
     // Launch event tightens the panel header from the canonical payload —
     // but only fields actually present, so a partial replay doesn't blank
@@ -5215,6 +6311,9 @@ function handleStreamEvent(backend, ev) {
       if (p.topic)  next.topic  = p.topic;
       if (p.depth)  next.depth  = p.depth;
       if (p.preset) next.preset = p.preset;
+      if (p.backend) next.backend = p.backend;
+      if (p.model)  next.model  = p.model;
+      if (p.models) next.models = p.models;
       st.config = next;
       renderPanelHeader(backend);
     }
@@ -5225,6 +6324,13 @@ function handleStreamEvent(backend, ev) {
     runPanelEls[backend].pause.hidden = true;
     runPanelEls[backend].cancel.hidden = true;
     runPanelEls[backend].resume.hidden = false;
+  } else if (ev.type === 'notice' && ev.payload?.signal === 'synth_start') {
+    // Synthesis pass picked up — flip the panel's phase slot so the meta
+    // line shows the synth model instead of the scouts model. This is
+    // the diagnostic surface the picker promises: at a glance the user
+    // sees "synthesis is on Opus."
+    st.phaseSlot = 'synthesis';
+    renderPanelHeader(backend);
   }
   const rowEl = appendEvent(backend, ev);
   recordRecentEvent(backend, ev, rowEl);
@@ -5236,6 +6342,10 @@ function handleStreamEvent(backend, ev) {
     bumpScoutCandidateCount(backend, ev);
     renderChipStrip(backend);
   }
+  // Watermark advances per accepted event, regardless of how the row
+  // landed in the DOM (folded/clustered/merged). This is what the
+  // reconcile poller compares against the server's buffered count.
+  st.renderedEventCount = (st.renderedEventCount || 0) + 1;
   renderStatusRow(backend);
   // Re-pin the log to the bottom if the user was already there, AFTER
   // every chrome side-effect has settled. The chip strip first-show and
@@ -5249,11 +6359,19 @@ function handleStreamDone(data) {
   const backend = data.backend;
   const st = runPanelState[backend];
   if (!st) return;
-  // status from the server: completed | paused | cancelled | errored
-  const status = data.status === 'paused' ? 'paused'
-               : data.code === 0          ? 'completed'
-               : data.signal              ? 'cancelled'
-               : 'errored';
+  // status from the server: completed | paused | cancelled | errored.
+  // Trust the server's status field first — the orchestrator exit handler
+  // now ranks pausedExit > cancelling > signal > code !== 0 > completed.
+  // Falling back to code/signal heuristics covers older payloads and the
+  // 'completed-without-synth' edge case (which behaves like completed).
+  const explicit = data.status;
+  const status =
+      explicit === 'paused'                       ? 'paused'
+    : explicit === 'cancelled'                    ? 'cancelled'
+    : explicit === 'errored'                      ? 'errored'
+    : data.code === 0                             ? 'completed'
+    : data.signal                                 ? 'cancelled'
+    :                                               'errored';
   st.status = status;
   st.mode = (status === 'paused') ? 'paused' : 'historical';
   st.completionPayload = { code: data.code, signal: data.signal, durationMs: data.durationMs };
@@ -5328,13 +6446,18 @@ function reconcileRunPanel(backend, run) {
   // Update derived state from server's authoritative values.
   let st = runPanelState[backend];
   const serverEvents = run.events || [];
-  const renderedLines = els.log.children.length;
+  // Authoritative comparison: the per-panel renderedEventCount watermark
+  // counts every event accepted by handleStreamEvent. Compare it to the
+  // server's buffered length, not the DOM row count — clustering and
+  // folding routinely produce fewer DOM rows than accepted events, so a
+  // row-count comparison would force a rebuild on every poll.
+  const acceptedEvents = st?.renderedEventCount ?? 0;
   const needsRebuild =
     els.root.hidden ||
     !st ||
     st.runId !== run.runId ||
-    renderedLines === 0 ||
-    renderedLines < serverEvents.length;
+    acceptedEvents === 0 ||
+    acceptedEvents < serverEvents.length;
   if (needsRebuild) {
     showRunPanel(backend, {
       config: run.config,
@@ -5353,6 +6476,11 @@ function reconcileRunPanel(backend, run) {
   st.scoutsInFlight = run.scoutsInFlight ?? st.scoutsInFlight;
   st.candidatesCount = run.candidatesCount ?? st.candidatesCount;
   st.lastEventAt = run.lastEventAt ?? st.lastEventAt;
+  // Server now exposes a `budget` snapshot for the active run (from the
+  // BudgetTracker). Surface it to the cap-progress vital. Note that
+  // `total_spent_usd` is the *authoritative* total — the stream-driven
+  // st.cost can briefly lag while the next `result` event is buffered.
+  if (run.budget) st.budget = run.budget;
   if (run.status && run.status !== st.status && st.mode === 'live') {
     st.status = run.status;
   }
@@ -5598,13 +6726,19 @@ $('#run-picker').addEventListener('run-change', async (e) => {
   renderEmptyDetail();
   if (state.view === 'findings') {
     await loadRun(ts);
+  } else if (state.view === 'review') {
+    await loadReviewInbox();
   } else {
     // Bucket views: keep the tab, just re-scope the bucket to the new run.
     await loadBucket(state.view);
   }
 });
 wireRunPicker();
+// Populate the model picker registry once at boot. Subsequent modal opens
+// just re-apply persisted state without re-fetching.
+initModelPicker().catch((e) => console.warn('model picker init failed:', e));
 $('#findings-btn').addEventListener('click', showFindings);
+$('#review-btn').addEventListener('click', showReviewInbox);
 $('#shortlist-btn').addEventListener('click', () => showBucket('shortlist'));
 $('#approved-btn').addEventListener('click', () => showBucket('approved'));
 $('#rejected-btn').addEventListener('click', () => showBucket('rejected'));

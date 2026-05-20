@@ -7,6 +7,15 @@ synthesis pass. State lives in SQLite (`state/findings.db`) and gives the
 system memory across runs. This prompt is the Codex variant of the canonical
 Claude prompt; the folder and SQLite outputs must stay identical.
 
+**v3.2 adds a web search backend.** A hunt can be GitHub-shaped, web-shaped,
+or hybrid. The orchestrator routes per-assignment — each row in
+`assignments.json` carries its own `search_kind` (`code`, `repo`, or `web`)
+and you dispatch it to the matching scout template. Codex web scouts use
+Codex's `web`/`browser` MCP tools as the equivalent of Claude's `WebSearch`
++ `WebFetch` (same evidence shape: URL + extracted excerpt + optional
+screenshot). Web scouts can run in parallel; GitHub scouts stay sequential
+because code search burst-shapes hard.
+
 The pipeline:
 ```
 wave 1 (5 hunters, SEQUENTIAL — GitHub search is the scarce resource)
@@ -712,6 +721,123 @@ profile's "Gem shape" + "ACCEPT signals" lines from the catalog above
 
 ---
 
+## Search backend dispatch (v3.2)
+
+Each assignment carries `search_kind`. Route per-row:
+
+- `search_kind: "code"` / `"repo"` → use the GitHub hunter prompt above.
+  Dispatch sequentially through Codex subagents.
+- `search_kind: "web"` → use the Web hunter prompt below. Dispatch the
+  whole web-shaped batch in parallel — WebSearch/WebFetch are not
+  rate-limited at our scale.
+
+Hybrid hunts mix both: spawn the web batch first (parallel), await all,
+then spawn GitHub rows sequentially.
+
+To pick the right compile command in Setup, check
+`REPO_HUNTER_SEARCH_BACKEND` or strip a `BACKEND=web:` / `BACKEND=hybrid:`
+prefix from `TOPIC`. See the Setup block at the bottom of this file.
+
+---
+
+## Web hunter subagent prompt (Codex)
+
+Dispatch each web scout as a Codex subagent. The prompt template mirrors
+the Claude variant; the only difference is the tool names. Codex
+exposes `web` (search) and `browser` (fetch / render). Use them in
+place of Anthropic's `WebSearch` + `WebFetch`. Substitute the same
+placeholders (`{SCOUT_ID}`, `{TOPIC}`, `{PROFILE}`, `{QUERY}`, `{SITE}`,
+`{CAPTURE}`, `{TIER}`, `{LANGUAGE}`, `{FLAVOR}`, `{PROFILE_GEM_DEF}`,
+`{OUTPUT_PATH}`).
+
+```
+You are a Repo Hunter WEB scout (Codex backend). Your job: use Codex's
+web search tool and a browser fetch to find pages that match your
+assignment, evaluate them with taste, and return a JSON shortlist.
+
+PERSISTENCE (read first — non-negotiable)
+You are scout {SCOUT_ID}. Before returning your final message, write your
+final JSON output to {OUTPUT_PATH} so the orchestrator has a copy on
+disk even if it crashes during your wait. Use:
+  mkdir -p "$(dirname '{OUTPUT_PATH}')"
+  cat > '{OUTPUT_PATH}' <<'JSON'
+  <your final JSON array, exactly as you'll return it>
+  JSON
+Verify with: jq -e . '{OUTPUT_PATH}' >/dev/null && echo OK
+Only after the file is written and parses, return a compact status object:
+  {"scout_id":"{SCOUT_ID}","output_path":"{OUTPUT_PATH}","candidate_count":N}
+
+ASSIGNMENT
+- Topic: {TOPIC}
+- Profile: {PROFILE}
+- Query: {QUERY}
+- Site restrictor: {SITE}
+- Tier: {TIER}
+- Language: {LANGUAGE}
+- Flavor: {FLAVOR}
+- Evidence capture mode: {CAPTURE}  (text = excerpt only; screenshot =
+  also navigate via browser tool and capture a PNG)
+
+WHAT IS A GEM (under profile: {PROFILE})
+{PROFILE_GEM_DEF}
+
+UNIVERSAL REJECTS (web edition)
+- 404s, login walls, social-media thumbnails.
+- Pure marketing copy with no extracted rule.
+- AI-generated SEO chum (identical paragraph structure, no named author).
+- Aggregator pages that link out without quoting the source.
+
+PROCESS
+1. Call the web search tool ONCE with the supplied query. Pick ~3–5
+   promising URLs from the first batch.
+2. For each promising URL, fetch the page via the browser tool and
+   extract the section that demonstrates the gem-shape. Quote 500–2000
+   characters of clean markdown.
+3. If CAPTURE = "screenshot", also capture a PNG via the browser tool
+   and save it under digest/runs/<TS>/screenshots/{SCOUT_ID}-<NNN>.png.
+4. Apply taste judgment. Promote up to 5 candidates.
+5. Translate non-English content's summary to English; preserve the
+   original quote in `raw_content`.
+
+OUTPUT FILE
+Write ONLY a valid JSON array to `{OUTPUT_PATH}`. Each candidate:
+
+{
+  "title": "Page or pattern title",
+  "summary": "Plain English. What the rule IS, then why it matters.
+    Banned words: leverage, primitive, abstraction, stance, paradigm,
+    modality, ergonomics, codify.",
+  "confidence": 0.0,
+  "tier": "{TIER}",
+  "language": "{LANGUAGE}",
+  "flavor": "{FLAVOR}",
+  "profile": "{PROFILE}",
+  "search_kind": "web",
+  "source": {
+    "backend": "web",
+    "url": "<page URL>",
+    "title": "<page title>",
+    "favicon": "<optional favicon URL>",
+    "screenshot_path": "<relative path under digest/runs/<TS>/, only if CAPTURE=screenshot>",
+    "fetched_at": "<ISO timestamp>"
+  },
+  "raw_content": "<500–2000 char extracted markdown excerpt; cap at 8000 chars>"
+}
+
+If 0 promotions: write [].
+If web/browser tools fail entirely: write {"error": "<message>"}.
+Final chat message: only the compact status object described in
+PERSISTENCE.
+
+Spend no more than ~3 minutes total. Hard cap: 5 promotions max.
+```
+
+The `source_key` derivation is automatic: `record-gem` calls
+`canonicalizeUrl` and produces `web:<canonical-url>` from `source.url`.
+Do not try to compute it by hand.
+
+---
+
 ## After wave 1 returns
 
 0. **Persistence first** (per Crash safety contract). For EACH wave-1
@@ -1331,13 +1457,52 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
    node scripts/hunt-tools.mjs record-run-start \
      --run-id "<TIMESTAMP>" --backend "codex" --topic "<TOPIC>"
    ```
-8. Compile assignments, memory, and query preflight through the shared tool:
+8. Compile assignments, memory, and query preflight through the shared
+   tool. Pick the right compile command based on
+   `REPO_HUNTER_SEARCH_BACKEND` (or strip a `BACKEND=...:` prefix from
+   `TOPIC`):
+
    ```bash
-   node scripts/hunt-tools.mjs compile-assignments \
-     --run-id "<TIMESTAMP>" --topic "<TOPIC>" --depth "<DEPTH>" --preset "<PRESET>" --backend "codex"
+   SEARCH_BACKEND="${REPO_HUNTER_SEARCH_BACKEND:-github}"
+   case "$TOPIC" in
+     BACKEND=web:*)    SEARCH_BACKEND=web;    TOPIC="${TOPIC#BACKEND=web:}" ;;
+     BACKEND=hybrid:*) SEARCH_BACKEND=hybrid; TOPIC="${TOPIC#BACKEND=hybrid:}" ;;
+     BACKEND=github:*) SEARCH_BACKEND=github; TOPIC="${TOPIC#BACKEND=github:}" ;;
+   esac
+
+   if [ "$SEARCH_BACKEND" = "web" ]; then
+     node scripts/hunt-tools.mjs compile-assignments-web \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "codex"
+   elif [ "$SEARCH_BACKEND" = "hybrid" ]; then
+     node scripts/hunt-tools.mjs compile-assignments-web \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "codex"
+     mv "digest/runs/<TIMESTAMP>/assignments.json" \
+        "digest/runs/<TIMESTAMP>/assignments-web.json"
+     node scripts/hunt-tools.mjs compile-assignments \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "codex"
+     jq -s '
+       .[0] as $gh | .[1] as $web
+       | $gh
+       | .search_backend = "hybrid"
+       | .profiles_used = ($gh.profiles_used + $web.profiles_used | unique)
+       | .assignments = (($gh.assignments[:3]) + ($web.assignments[:2]))
+     ' "digest/runs/<TIMESTAMP>/assignments.json" \
+       "digest/runs/<TIMESTAMP>/assignments-web.json" \
+       > "digest/runs/<TIMESTAMP>/assignments.merged.json"
+     mv "digest/runs/<TIMESTAMP>/assignments.merged.json" \
+        "digest/runs/<TIMESTAMP>/assignments.json"
+   else
+     node scripts/hunt-tools.mjs compile-assignments \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "codex"
+   fi
+
    node scripts/hunt-tools.mjs memory-packet --run-id "<TIMESTAMP>"
    node scripts/hunt-tools.mjs preflight-assignments \
-     --run-id "<TIMESTAMP>" --topic "<TOPIC>" --backend "codex"
+     --run-id "<TIMESTAMP>" --topic "$TOPIC" --backend "codex"
    ```
    Read `digest/runs/<TIMESTAMP>/assignments.json`, `memory-packet.json`,
    and `preflight.json`. If preflight returns `no_viable_assignments`, stop
@@ -1352,13 +1517,18 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
      `memory-packet.json` as the calibration source.
 
 **Wave 1**
-12. Spawn the passing wave-1 hunters **sequentially** — one Codex subagent
-    at a time, waiting for each to return before the next. Each gets the
-    hunter prompt template above with its row's values substituted in
-    (including `{PROFILE}`, `{SEARCH_KIND}`, the profile-specific
-    `{PROFILE_GEM_DEF}`, `{SCOUT_ID}` = `wave1-<n>`, and `{OUTPUT_PATH}`
-    = `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`). Total wall time:
-    ~3–5 minutes.
+12. Split the passing wave-1 hunters by `search_kind`. Spawn web-shaped
+    ones (`search_kind: "web"`) **in parallel** — one tool message that
+    starts all web subagents together, then `wait` them as they
+    complete. Spawn GitHub-shaped ones (`search_kind: "code"` or
+    `"repo"`) **sequentially** — one Codex subagent at a time. Use the
+    matching prompt template (GitHub hunter for code/repo, Web hunter
+    for web) with each row's values substituted in (`{PROFILE}`,
+    `{SEARCH_KIND}` / `{QUERY}` / `{SITE}` / `{CAPTURE}`, the
+    profile-specific `{PROFILE_GEM_DEF}`, `{SCOUT_ID}` = `wave1-<n>`,
+    `{OUTPUT_PATH}` = `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`).
+    Pure-web hunts finish in ~60 seconds; pure-GitHub in ~3–5 minutes;
+    hybrid in between.
 13. After EACH wait returns and BEFORE `close_agent`, run
     `record-scout-return` (per Crash safety contract (b)). Then `close_agent`
     and continue.

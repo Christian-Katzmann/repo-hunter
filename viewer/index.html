@@ -26,6 +26,7 @@
     <div class="spacer"></div>
     <nav class="tabs" aria-label="View">
       <button id="findings-btn" class="active" data-view="findings">findings</button>
+      <button id="review-btn" data-view="review">review</button>
       <button id="shortlist-btn" data-view="shortlist">shortlist</button>
       <button id="approved-btn" data-view="approved">approved</button>
       <button id="rejected-btn" data-view="rejected">rejected</button>
@@ -131,6 +132,16 @@
           <button type="button" class="log-layer-btn" data-layer="balance" title="Balance — focus content + spawns/returns + clustered tools">balance</button>
           <button type="button" class="log-layer-btn" data-layer="full"    title="Full — every event, with auto-fold still active">full</button>
         </div>
+        <!--
+          Typographic density toggle (Session 4 Phase 2 — Step 2.1). Separate
+          from the layer toggle: the layer toggle controls WHICH events show
+          (content density); this controls HOW they show (type density).
+          Per-backend localStorage at repo-hunter:log-density:<backend>.
+        -->
+        <div class="run-panel-density-toggle" role="radiogroup" aria-label="Typographic density">
+          <button type="button" class="run-panel-density-btn" data-density="comfortable" title="Comfortable — 12px / 1.5 line height">comfortable</button>
+          <button type="button" class="run-panel-density-btn" data-density="compact" title="Compact — 10px / 1.3 line height">compact</button>
+        </div>
         <div class="run-log-find" role="search" aria-label="Find in visible log">
           <input class="run-log-find-input" type="search" placeholder="find log"
             autocomplete="off" spellcheck="false" aria-label="Find in visible log rows"
@@ -187,7 +198,7 @@
         scrolls *with* the panel chrome, not the log content.
       -->
       <div class="run-log-wrap">
-        <div class="run-log" data-layer="balance" tabindex="0"></div>
+        <div class="run-log" data-layer="balance" data-density="comfortable" tabindex="0"></div>
         <button type="button" class="run-log-rejoin" hidden aria-live="polite">
           <span class="rejoin-arrow">↓</span>
           <span class="rejoin-count">0</span>
@@ -208,6 +219,10 @@
           <button type="button" class="log-layer-btn" data-layer="focus"   title="Focus — prose, findings, errors, phases">focus</button>
           <button type="button" class="log-layer-btn" data-layer="balance" title="Balance — focus content + spawns/returns + clustered tools">balance</button>
           <button type="button" class="log-layer-btn" data-layer="full"    title="Full — every event, with auto-fold still active">full</button>
+        </div>
+        <div class="run-panel-density-toggle" role="radiogroup" aria-label="Typographic density">
+          <button type="button" class="run-panel-density-btn" data-density="comfortable" title="Comfortable — 12px / 1.5 line height">comfortable</button>
+          <button type="button" class="run-panel-density-btn" data-density="compact" title="Compact — 10px / 1.3 line height">compact</button>
         </div>
         <div class="run-log-find" role="search" aria-label="Find in visible log">
           <input class="run-log-find-input" type="search" placeholder="find log"
@@ -244,7 +259,7 @@
       <div class="run-panel-errors" role="region" aria-label="Errors" hidden></div>
       <div class="run-panel-recent" role="list" aria-label="Recent meaningful events" hidden></div>
       <div class="run-log-wrap">
-        <div class="run-log" data-layer="balance" tabindex="0"></div>
+        <div class="run-log" data-layer="balance" data-density="comfortable" tabindex="0"></div>
         <button type="button" class="run-log-rejoin" hidden aria-live="polite">
           <span class="rejoin-arrow">↓</span>
           <span class="rejoin-count">0</span>
@@ -326,10 +341,10 @@
           <span class="field-label">Backend</span>
           <span class="field-hint">Choose the agent runtime for this hunt.</span>
           <div class="seg backend-seg" role="radiogroup" aria-label="Backend">
-            <input type="radio" name="backend" value="claude" id="backend-claude" checked>
-              <label for="backend-claude">Claude<small>current</small></label>
-            <input type="radio" name="backend" value="codex" id="backend-codex">
-              <label for="backend-codex">Codex<small>safe stack</small></label>
+            <input type="radio" name="backend" value="codex" id="backend-codex" checked>
+              <label for="backend-codex">Codex<small>gpt-5.5/high</small></label>
+            <input type="radio" name="backend" value="claude" id="backend-claude">
+              <label for="backend-claude">Claude<small>sonnet</small></label>
           </div>
         </div>
 
@@ -348,7 +363,18 @@
 
         <div class="field">
           <span class="field-label">Models</span>
-          <span class="field-hint">Cost vs. quality tradeoff for the subagents.</span>
+          <span class="field-hint">
+            Pick a preset shortcut, then override per role. Synthesis runs in a
+            separate process on its own reserved budget — never silently downgrades.
+          </span>
+          <!--
+            Preset chips: clicking one writes its model trio into the three
+            role pickers below (and is the canonical preset name carried to
+            the launcher for budget defaults). The chips are mutually
+            exclusive — radio semantics, segmented-control styling — but
+            unlike a normal radio group they also drive a side-effect on
+            the role selects.
+          -->
           <div class="seg" role="radiogroup" aria-label="Preset">
             <input type="radio" name="preset" value="light" id="preset-light">
               <label for="preset-light">light<small>fast</small></label>
@@ -356,6 +382,27 @@
               <label for="preset-balanced">balanced<small>quality</small></label>
             <input type="radio" name="preset" value="heavy" id="preset-heavy">
               <label for="preset-heavy">heavy<small>deep</small></label>
+          </div>
+          <!--
+            Per-role pickers — three small selects on one row. The picker is
+            backend-aware: the active backend filters MODEL_OPTIONS down to
+            its compatible set (mixing Claude/Codex across roles is not
+            supported in Phase 2). Populated by app.js from the
+            /api/model-options registry on modal open.
+          -->
+          <div class="role-pickers" role="group" aria-label="Per-role model picker">
+            <label class="role-picker">
+              <span class="role-picker-label">Orchestrator</span>
+              <select id="model-orchestrator" name="model-orchestrator"></select>
+            </label>
+            <label class="role-picker">
+              <span class="role-picker-label">Scouts</span>
+              <select id="model-scouts" name="model-scouts"></select>
+            </label>
+            <label class="role-picker">
+              <span class="role-picker-label">Synthesis</span>
+              <select id="model-synthesis" name="model-synthesis"></select>
+            </label>
           </div>
         </div>
 
@@ -365,6 +412,13 @@
       </div>
 
       <div class="modal-footer">
+        <!--
+          Inline notice slot. Holds the server-side error message when
+          /api/runs/new rejects the form (no panel exists yet to surface it
+          via the in-panel error tray). Hidden until populated.
+        -->
+        <div id="new-run-notice" class="modal-notice" role="alert" hidden></div>
+        <span class="spacer"></span>
         <button type="button" class="ghost modal-close">cancel</button>
         <button type="submit" id="new-run-submit" class="cta">start hunt</button>
       </div>

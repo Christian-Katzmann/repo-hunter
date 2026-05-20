@@ -6,6 +6,16 @@ This is **v3**: two-pass adaptive hunt with graph-walking and a final Opus
 synthesis pass. State lives in SQLite (`state/findings.db`) and gives the
 system memory across runs.
 
+**v3.2 adds a web search backend.** A hunt can be GitHub-shaped, web-shaped,
+or hybrid. The orchestrator routes per-assignment — each row in
+`assignments.json` carries its own `search_kind` (`code`, `repo`, `web`),
+and you dispatch it to the matching scout template. The first
+`compile-assignments-web` invocation writes `search_backend: "web"` into
+`assignments.json` and produces 5 web-shaped assignments (natural-language
+queries, optional `site:` restrictors, web profile catalog). Web scouts can
+be spawned **in parallel** because WebSearch/WebFetch are not rate-limited
+at our scale. GitHub scouts stay sequential.
+
 The pipeline:
 ```
 wave 1 (5 hunters, SEQUENTIAL — code search is the scarce resource)
@@ -83,6 +93,39 @@ The orchestrator session itself uses whatever model `claude` was launched with.
 
 The system lives in `~/Dev/Playground/repo-hunter/`. You are running in that
 directory (or its parent — verify with `pwd`).
+
+---
+
+## Budget wind-down — non-negotiable
+
+The viewer's server tracks cost per turn against two separate pools:
+the **scout pool** (covers planning + scouts + final eval) and the
+**reserved synthesis pool** (a separate `claude --print` child the
+server spawns after you exit, with its own `--max-budget-usd`).
+
+Between waves — and after every scout return — check the wind-down
+signal:
+
+```bash
+if [ -f "state/run-budget.claude.json" ]; then
+  SIGNAL=$(jq -r '.signal // empty' state/run-budget.claude.json 2>/dev/null)
+  case "$SIGNAL" in
+    scout_cap)
+      echo "scout budget exhausted — finishing in-flight work and exiting"
+      # Stop spawning new scouts. Finish any tool-call that is mid-flight,
+      # then proceed straight to record-gem / final-eval / exit. The
+      # synthesis pass runs in a separate child after you exit.
+      ;;
+    winddown)
+      echo "wind-down — finish this wave, do not start another"
+      ;;
+  esac
+fi
+```
+
+Hard rule: **never SIGTERM yourself mid-tool**. Corrupting a gem record
+is worse than overrunning by a turn. Finish the current scout's
+`record-scout-return`, then stop spawning.
 
 ---
 
@@ -681,6 +724,165 @@ profile's "Gem shape" + "ACCEPT signals" lines from the catalog above
 
 ---
 
+## Search backend dispatch (v3.2)
+
+Each assignment carries `search_kind`. Route per-row:
+
+- `search_kind: "code"` or `"repo"` → use the GitHub Hunter prompt above.
+  Dispatch **sequentially** (one Task at a time).
+- `search_kind: "web"` → use the Web Hunter prompt below. Dispatch the
+  whole web-shaped batch **in parallel** (one tool message with all spawns).
+
+If `assignments.json` mixes web and GitHub rows (hybrid hunt), spawn the
+web batch first in parallel, await all returns, then spawn GitHub rows
+sequentially. Web scouts use `WebSearch` + `WebFetch` which have no
+per-minute cap at our scale, so the wall time win matters; GitHub
+sequential dispatch stays mandatory because code search burst-shaping is
+strict.
+
+To know which compile-assignments command to call in Setup, check the
+`search_backend` field in `assignments.json` if it already exists, or
+infer it from the topic / launcher env vars:
+
+- `REPO_HUNTER_SEARCH_BACKEND=web` → `compile-assignments-web`
+- `REPO_HUNTER_SEARCH_BACKEND=hybrid` → call both, merge results
+  (`compile-assignments` writes 3 GitHub rows; `compile-assignments-web
+  --offset 3` writes 2 web rows; or run them sequentially and concatenate
+  the `assignments` arrays into one envelope before preflight)
+- Default (unset / `github`) → `compile-assignments` (existing behavior)
+
+If you'd like to override at TOPIC time, prefix the topic with
+`BACKEND=web:` and the launcher will set the env var for you.
+
+---
+
+## Web hunter subagent prompt
+
+Dispatch each web hunter via the Task tool with `subagent_type:
+"general-purpose"`, `description: "<SCOUT_ID>"`, and `model:
+"<HUNTER_MODEL from PRESET>"`. Substitute `{TOPIC}`, `{PROFILE}`,
+`{QUERY}`, `{SITE}` (or "(none)"), `{CAPTURE}` (`text` or `screenshot`),
+`{TIER}`, `{LANGUAGE}`, `{FLAVOR}`, `{PROFILE_GEM_DEF}`, `{OUTPUT_PATH}`,
+`{SCOUT_ID}` into this template (`{OUTPUT_PATH}` is
+`digest/runs/<TS>/scouts/<SCOUT_ID>.json`):
+
+```
+You are a Repo Hunter WEB scout. Your job: use WebSearch + WebFetch to
+find pages that match your assignment, evaluate them with taste, and
+return a JSON shortlist.
+
+PERSISTENCE (read first — non-negotiable)
+You are scout {SCOUT_ID}. Before returning your final message, write your
+final JSON output to {OUTPUT_PATH} so the orchestrator has a copy on
+disk even if it crashes during your wait. Use:
+  mkdir -p "$(dirname '{OUTPUT_PATH}')"
+  cat > '{OUTPUT_PATH}' <<'JSON'
+  <your final JSON array, exactly as you'll return it>
+  JSON
+Verify with: jq -e . '{OUTPUT_PATH}' >/dev/null && echo OK
+Only after the file is written and parses, return a compact status
+object:
+  {"scout_id":"{SCOUT_ID}","output_path":"{OUTPUT_PATH}","candidate_count":N}
+
+ASSIGNMENT
+- Topic: {TOPIC}
+- Profile: {PROFILE}
+- Query: {QUERY}
+- Site restrictor: {SITE}
+- Tier: {TIER}
+- Language: {LANGUAGE}
+- Flavor: {FLAVOR}
+- Evidence capture mode: {CAPTURE}   (text = excerpt only; screenshot =
+  also call mcp__chrome-devtools__navigate_page + take_screenshot)
+
+WHAT IS A GEM (under profile: {PROFILE})
+{PROFILE_GEM_DEF}
+
+TOPIC FIT GATE
+Promote a page only when the actual rendered content carries the gem
+shape — not when the URL merely contains the keyword. Write down the
+concrete evidence in your notes: the rule you'd quote in a design
+review tomorrow, plus the dimension / hex code / microcopy phrase /
+section heading that proves it.
+
+UNIVERSAL REJECTS (web edition)
+- 404s / "page not found" / login walls.
+- Pinterest/Instagram/Reddit thumbnails that link nowhere substantive.
+- Pure marketing copy with no extracted rule.
+- Blog hot-takes about gov design with no source page cited.
+- AI-generated SEO chum: identical paragraph structure, no named
+  authors, no dated updates, no concrete examples.
+- Aggregator pages that link out without quoting the source.
+
+PROCESS
+
+1. Run WebSearch ONCE with the supplied query:
+     WebSearch({ query: "{QUERY}" })
+   The runtime returns ~5–10 results with URL + snippet. Wave-1 budget
+   is one search call per scout — pick promising URLs from this one
+   batch.
+
+2. For each promising URL (target ~3–5), fetch the page:
+     WebFetch({ url: "<url>", prompt: "Extract the section that
+     demonstrates: <one-sentence description of what you're looking
+     for>. Quote 500–2000 chars of markdown including any specific
+     rules, hex codes, microcopy, or accessibility notes." })
+
+3. If CAPTURE = "screenshot", also call:
+     mcp__chrome-devtools__navigate_page  → url
+     mcp__chrome-devtools__take_screenshot → save to
+       digest/runs/<TS>/screenshots/{SCOUT_ID}-<NNN>.png
+   Record the path as `source.screenshot_path` on the gem.
+
+4. Apply taste judgment per the profile gem definition. Promote up to
+   5 candidates. For non-English content, write the summary in English
+   (translate the rule, not the page).
+
+OUTPUT FILE
+Write ONLY a valid JSON array to `{OUTPUT_PATH}`, no surrounding prose.
+Each promoted candidate:
+
+{
+  "title": "Page or pattern title — plain English",
+  "summary": "One paragraph explaining the rule like you're briefing a
+    smart 12-year-old. Lead with what it IS in concrete terms, then
+    why it matters. Banned words: leverage, primitive, abstraction,
+    stance, paradigm, modality, ergonomics, codify.",
+  "confidence": 0.0,
+  "tier": "{TIER}",
+  "language": "{LANGUAGE}",
+  "flavor": "{FLAVOR}",
+  "profile": "{PROFILE}",
+  "search_kind": "web",
+  "source": {
+    "backend": "web",
+    "url": "<the page URL>",
+    "title": "<page title as fetched>",
+    "favicon": "<optional favicon URL>",
+    "screenshot_path": "<relative path under digest/runs/<TS>/, only if CAPTURE=screenshot>",
+    "fetched_at": "<ISO timestamp>"
+  },
+  "raw_content": "<the 500–2000 char extracted markdown excerpt; cap at 8000 chars>"
+}
+
+If 0 promotions: write [].
+If both WebSearch and WebFetch fail entirely: write {"error": "<message>"}.
+Final chat message: only the compact status object described in
+PERSISTENCE, not the full candidate array.
+
+Spend no more than ~3 minutes total. Hard cap: 5 promotions max.
+```
+
+The orchestrator substitutes `{PROFILE_GEM_DEF}` with the matching web
+profile's "Gem shape" + "Accept signals" lines from the catalog
+(`gov-pattern`, `competitor`, `domain-content`, `design-system-page`,
+`regulatory-source`). The dedup `source_key` for a web gem is
+`web:<canonical-url>`; canonicalization rules live in
+`scripts/search-tool.mjs` (`canonicalizeUrl`) and the gem-record path
+calls it automatically. You do not have to compute the key yourself.
+
+---
+
 ## After wave 1 returns
 
 0. **Persistence first** (per Crash safety contract). After EACH scout's
@@ -995,6 +1197,26 @@ After `manifest.json` is written, first build the compact packet:
 node scripts/hunt-tools.mjs build-synthesis-packet --run-id "<TIMESTAMP>"
 ```
 
+**v2 hand-off check.** Before dispatching the synthesizer subagent,
+check the environment:
+
+```bash
+if [ "${REPO_HUNTER_SYNTH_VIA_SERVER:-}" = "1" ]; then
+  echo "synthesis-via-server enabled — orchestrator exiting after packet build"
+  exit 0
+fi
+```
+
+When the viewer launched this run with `REPO_HUNTER_SYNTH_VIA_SERVER=1`
+(the v2 default for the Claude backend), the server will spawn a
+separate `claude --print` child against the reserved synthesis budget
+once you exit cleanly. Do NOT also dispatch the synthesizer subagent
+below — that would spend the scout pool on a job the server is about
+to run on the reserved synth pool. Just exit.
+
+If the env var is empty/missing (legacy path), continue with the
+inline synthesizer dispatch as before:
+
 Then dispatch ONE synthesizer subagent via Task with `subagent_type:
 "general-purpose"`, `description: "synthesize"` (the keyword "synth" in the
 description tells the viewer to label this subagent "The Editor" in the
@@ -1085,9 +1307,13 @@ normal hunt. Use the shared tool calls in this prompt:
   manifest regeneration.
 - `finalize-run` writes final counts and the optional nickname.
 
-The source-key identity remains `<owner/repo>:<path>`. For repo-level gems use
-`README.md` when the README is the main evidence, otherwise `.repo`. The helper
-escapes SQL internally through structured values, so quote handling is not a
+The source-key identity is `<owner/repo>:<path>` for GitHub gems
+(repo-level gems use `README.md` when the README is the main evidence,
+otherwise `.repo`) and `web:<canonical-url>` for web-backend gems. The
+canonicalization rules (lowercase scheme/host, drop default ports, drop
+fragment, strip tracking params, sort remaining params, collapse
+trailing slash) live in `scripts/search-tool.mjs`. The helper escapes
+SQL internally through structured values, so quote handling is not a
 model responsibility.
 
 ---
@@ -1275,13 +1501,63 @@ PRESET=`balanced`.
    node scripts/hunt-tools.mjs record-run-start \
      --run-id "<TIMESTAMP>" --backend "claude" --topic "<TOPIC>"
    ```
-8. Compile assignments, memory, and query preflight through the shared tool:
+8. Compile assignments, memory, and query preflight through the shared tool.
+   **If `REPO_HUNTER_ASSIGNMENTS_PRECOMPILED=1`** the launcher already wrote
+   `digest/runs/<TIMESTAMP>/{assignments.json,memory-packet.json,preflight.json}`
+   for you — skip this entire step and jump to "Read `digest/runs/...`" below.
+   Otherwise pick the right compile command based on `REPO_HUNTER_SEARCH_BACKEND`
+   (or strip a `BACKEND=...:` prefix from TOPIC first):
+
    ```bash
-   node scripts/hunt-tools.mjs compile-assignments \
-     --run-id "<TIMESTAMP>" --topic "<TOPIC>" --depth "<DEPTH>" --preset "<PRESET>" --backend "claude"
+   if [ "${REPO_HUNTER_ASSIGNMENTS_PRECOMPILED:-}" = "1" ]; then
+     echo "assignments pre-compiled by launcher; skipping compile/memory/preflight"
+   else
+   SEARCH_BACKEND="${REPO_HUNTER_SEARCH_BACKEND:-github}"
+   case "$TOPIC" in
+     BACKEND=web:*)    SEARCH_BACKEND=web;    TOPIC="${TOPIC#BACKEND=web:}" ;;
+     BACKEND=hybrid:*) SEARCH_BACKEND=hybrid; TOPIC="${TOPIC#BACKEND=hybrid:}" ;;
+     BACKEND=github:*) SEARCH_BACKEND=github; TOPIC="${TOPIC#BACKEND=github:}" ;;
+   esac
+
+   if [ "$SEARCH_BACKEND" = "web" ]; then
+     node scripts/hunt-tools.mjs compile-assignments-web \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "claude"
+   elif [ "$SEARCH_BACKEND" = "hybrid" ]; then
+     # Hybrid: compile both; web gets the first half, github the rest.
+     # Until first-class hybrid lands, the simplest path is two writes
+     # and a manual merge — keep the assignments_web.json untouched as
+     # an audit trail.
+     node scripts/hunt-tools.mjs compile-assignments-web \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "claude"
+     mv "digest/runs/<TIMESTAMP>/assignments.json" \
+        "digest/runs/<TIMESTAMP>/assignments-web.json"
+     node scripts/hunt-tools.mjs compile-assignments \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "claude"
+     # Merge: keep 3 github + 2 web. Use jq to combine.
+     jq -s '
+       .[0] as $gh | .[1] as $web
+       | $gh
+       | .search_backend = "hybrid"
+       | .profiles_used = ($gh.profiles_used + $web.profiles_used | unique)
+       | .assignments = (($gh.assignments[:3]) + ($web.assignments[:2]))
+     ' "digest/runs/<TIMESTAMP>/assignments.json" \
+       "digest/runs/<TIMESTAMP>/assignments-web.json" \
+       > "digest/runs/<TIMESTAMP>/assignments.merged.json"
+     mv "digest/runs/<TIMESTAMP>/assignments.merged.json" \
+        "digest/runs/<TIMESTAMP>/assignments.json"
+   else
+     node scripts/hunt-tools.mjs compile-assignments \
+       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --preset "<PRESET>" --backend "claude"
+   fi
+
    node scripts/hunt-tools.mjs memory-packet --run-id "<TIMESTAMP>"
    node scripts/hunt-tools.mjs preflight-assignments \
-     --run-id "<TIMESTAMP>" --topic "<TOPIC>" --backend "claude"
+     --run-id "<TIMESTAMP>" --topic "$TOPIC" --backend "claude"
+   fi
    ```
    Read `digest/runs/<TIMESTAMP>/assignments.json`, `memory-packet.json`,
    and `preflight.json`. If preflight returns `no_viable_assignments`, stop
@@ -1296,13 +1572,20 @@ PRESET=`balanced`.
      `memory-packet.json` as the calibration source.
 
 **Wave 1**
-12. Spawn the passing wave-1 hunters **sequentially** — one Task call at a
-    time, waiting for each to return before the next. Each gets the hunter prompt
-    template above with its row's values substituted in (including
-    `{PROFILE}`, `{SEARCH_KIND}`, the profile-specific `{PROFILE_GEM_DEF}`,
-    `{SCOUT_ID}` = `wave1-<n>`, and `{OUTPUT_PATH}` =
-    `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`). Total wall time:
-    ~3–5 minutes.
+12. Split the passing wave-1 hunters by `search_kind`. Spawn the
+    web-shaped ones (`search_kind: "web"`) **in parallel** as a single
+    tool message — WebSearch/WebFetch are not rate-limited at our scale,
+    so the wall time win matters. Spawn the GitHub-shaped ones
+    (`search_kind: "code"` or `"repo"`) **sequentially** — one Task call
+    at a time, waiting for each to return — because GitHub code search
+    burst-shapes strictly. For a pure-web hunt the whole wave finishes
+    in ~60 seconds; for a pure-GitHub hunt it's ~3–5 minutes; hybrid is
+    somewhere in between. Each scout gets the matching prompt template
+    above (GitHub Hunter for code/repo, Web Hunter for web) with its
+    row's values substituted in (`{PROFILE}`, `{SEARCH_KIND}` /
+    `{QUERY}` / `{SITE}` / `{CAPTURE}`, the profile-specific
+    `{PROFILE_GEM_DEF}`, `{SCOUT_ID}` = `wave1-<n>`, and `{OUTPUT_PATH}`
+    = `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`).
 13. After EACH wave-1 scout returns: run `record-scout-return` (per Crash
     safety contract (b)) before evaluating.
 14. When all passing hunters are done: run `mark-phase` for `wave1`, then first-pass

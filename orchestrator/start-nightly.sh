@@ -41,4 +41,10 @@ echo "Repo Hunter — kicking off run from $PROJECT_DIR"
 echo "Caffeinated. Loading master prompt into Claude Code…"
 echo
 
+# v2 budget split: the orchestrator launched directly from this script
+# runs without the viewer server, so it has no second-phase synth child
+# behind it. Leave REPO_HUNTER_SYNTH_VIA_SERVER unset so the legacy
+# inline synthesizer dispatch in hunt.md fires. (The viewer's
+# `/api/runs/new` path sets the env var when launching a server-driven
+# hunt; this terminal-only fallback keeps doing it all in one process.)
 caffeinate -dims claude "$(cat "$PROMPT_FILE")"

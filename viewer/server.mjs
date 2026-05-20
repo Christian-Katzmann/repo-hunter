@@ -12,6 +12,7 @@
 //   GET  /api/runs/stream                → SSE: live log lines (each event tagged with `backend`)
 //   DELETE /api/runs/current?backend=…   → cancel that backend's run (omit ?backend= to cancel the first running)
 //   GET  /api/buckets/:bucket?run=:ts    → gems in 'shortlist' | 'approved' | 'rejected' for that run
+//   GET  /api/review-gems                → cross-run review inbox (untriaged + buckets)
 //   GET  /api/approved-gems              → cross-run aggregation of every approved gem (ideas mode)
 //   POST /api/gems/status                → { source_key, run_ts, status, note? } — set bucket
 //
@@ -41,7 +42,13 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { spawn, execSync } from 'node:child_process';
+import { spawn, spawnSync, execSync } from 'node:child_process';
+import {
+  resolveBudget,
+  BudgetTracker,
+  WINDDOWN_THRESHOLD,
+} from '../scripts/budget-tracker.mjs';
+import { deriveSourceKey } from '../scripts/search-tool.mjs';
 
 const PORT = parseInt(process.env.PORT ?? '5050', 10);
 const VIEWER = import.meta.dirname;
@@ -79,7 +86,12 @@ const ORCHESTRATOR_PROMPT_FILES = {
 const VALID_IDEA_MODES    = new Set(['adopt', 'extract', 'distill', 'resurrect']);
 const VALID_IDEA_STATUSES = new Set(['incubating', 'active', 'parked', 'killed']);
 const VALID_TAG_KINDS     = new Set(['project', 'skill']);
-const MAX_BUDGET_USD = '10';
+// Legacy single-budget shape — kept only as the per-process safety net
+// passed to `claude --print --max-budget-usd`. v2's authoritative budget
+// lives on runState.budget (see resolveBudget in scripts/budget-tracker.mjs),
+// which splits scout vs synth and tracks each pool separately. The SDK
+// cap is the last-resort backstop; server-side cost accounting drives
+// wind-down, scout-cap, and hard-cap behaviour.
 const CODEX_RUN_TIMEOUT_MS = 50 * 60 * 1000;
 const LOG_BUFFER_LIMIT = 600;
 const VALID_BACKENDS = new Set(['claude', 'codex']);
@@ -196,9 +208,8 @@ async function getRun(ts) {
         gem.domain = meta.domain;
         gem.flavor ||= meta.flavor;
         gem.tier ||= meta.tier;
-        if (meta.source?.repo && meta.source?.path) {
-          gem.source_key = `${meta.source.repo}:${meta.source.path}`;
-        }
+        const derived = deriveSourceKey(meta);
+        if (derived) gem.source_key = derived;
       } catch {}
     }
   }
@@ -250,7 +261,7 @@ async function getGem(ts, id) {
   const metaRaw = await safeRead(path.join(dir, 'meta.json'));
   if (!metaRaw) return null;
   const meta = JSON.parse(metaRaw);
-  const sourceKey = meta.source ? `${meta.source.repo}:${meta.source.path}` : null;
+  const sourceKey = deriveSourceKey(meta);
   let status = null;
   if (sourceKey) {
     // Per-run scope — only this run's status, not a sibling run's curation.
@@ -496,6 +507,96 @@ async function getApprovedGemsCrossRun() {
         row.summary = meta.summary;
         row.confidence = meta.confidence;
       } catch {}
+    }
+  }
+  await decorateGemsWithNotepadFlag(rows);
+  return rows;
+}
+
+async function getReviewGemsCrossRun() {
+  // Cross-run review inbox. One row per source_key, enriched with the latest
+  // bucket assignment (if any) plus a manifest-backed deep link to the best
+  // available run detail. This is a review queue, not a new bucket: untriaged
+  // means "no gem_status row exists for this gem anywhere."
+  const rows = dbQuery(`
+    SELECT g.id, g.source_key, g.title, g.url, g.tier, g.flavor,
+           g.ecosystem, g.language, g.domain, g.best_confidence, g.best_run,
+           g.first_seen, g.last_seen, g.seen_count,
+           latest.status, latest.run_id AS status_run_id,
+           latest.changed_at AS status_changed_at, latest.note AS status_note,
+           COALESCE(status_counts.status_count, 0) AS status_count
+    FROM gems g
+    LEFT JOIN gem_status latest ON latest.rowid = (
+      SELECT gs2.rowid
+      FROM gem_status gs2
+      WHERE gs2.gem_id = g.id
+      ORDER BY gs2.changed_at DESC, gs2.rowid DESC
+      LIMIT 1
+    )
+    LEFT JOIN (
+      SELECT gem_id, COUNT(*) AS status_count
+      FROM gem_status
+      GROUP BY gem_id
+    ) status_counts ON status_counts.gem_id = g.id
+    ORDER BY
+      CASE
+        WHEN latest.status IS NULL THEN 0
+        WHEN latest.status = 'shortlist' THEN 1
+        WHEN latest.status = 'approved' THEN 2
+        WHEN latest.status = 'rejected' THEN 3
+        ELSE 4
+      END,
+      COALESCE(latest.changed_at, g.last_seen) DESC;
+  `);
+  if (!rows.length) return rows;
+
+  const manifestCache = {};
+  async function loadManifest(runId) {
+    if (!runId) return null;
+    if (manifestCache[runId] !== undefined) return manifestCache[runId];
+    const raw = await safeRead(path.join(DIGEST, runId, 'manifest.json'));
+    let m = null;
+    if (raw) try { m = JSON.parse(raw); } catch {}
+    manifestCache[runId] = m;
+    return m;
+  }
+
+  for (const row of rows) {
+    row.review_status = row.status || 'untriaged';
+    const candidateRuns = [
+      row.best_run,
+      row.status_run_id,
+      row.last_seen,
+      row.first_seen,
+    ].filter(Boolean);
+    for (const runId of [...new Set(candidateRuns)]) {
+      const manifest = await loadManifest(runId);
+      const inManifest = (manifest?.gems || []).find((g) =>
+        g.source_key === row.source_key || g.url === row.url
+      );
+      if (!inManifest) continue;
+
+      row.run_ts = runId;
+      row.gem_id_in_run = inManifest.id;
+      row.rank = inManifest.rank;
+      row.verdict = inManifest.verdict;
+
+      const metaRaw = await safeRead(
+        path.join(DIGEST, runId, 'gems', inManifest.id, 'meta.json')
+      );
+      if (metaRaw) {
+        try {
+          const meta = JSON.parse(metaRaw);
+          row.summary = meta.summary;
+          row.confidence = meta.confidence;
+          row.tier ||= meta.tier;
+          row.flavor ||= meta.flavor;
+          row.ecosystem ||= meta.ecosystem;
+          row.language ||= meta.language;
+          row.domain ||= meta.domain;
+        } catch {}
+      }
+      break;
     }
   }
   await decorateGemsWithNotepadFlag(rows);
@@ -1803,6 +1904,12 @@ const STATE_DIR_PATH = path.join(ROOT, 'state');
 const LEGACY_IN_PROGRESS_FILE = path.join(STATE_DIR_PATH, 'in-progress.json');
 const inProgressMarkerPath = (backend) =>
   path.join(STATE_DIR_PATH, `in-progress.${backend}.json`);
+// Wind-down / scout-cap signal file. Polled by the orchestrator hunt
+// template between waves so it can stop spawning new scouts when the
+// server says the pool is exhausted. Per-backend so a Claude wind-down
+// doesn't cross-signal a Codex hunt running in parallel.
+const runBudgetPath = (backend) =>
+  path.join(STATE_DIR_PATH, `run-budget.${backend}.json`);
 
 async function writeInProgressMarker(backend, payload) {
   try {
@@ -1819,12 +1926,36 @@ async function readInProgressMarker(backend) {
     return JSON.parse(raw);
   } catch { return null; }
 }
+async function writeRunBudgetFile(backend, payload) {
+  try {
+    await fs.mkdir(STATE_DIR_PATH, { recursive: true });
+    await fs.writeFile(runBudgetPath(backend), JSON.stringify(payload, null, 2));
+  } catch {}
+}
+async function clearRunBudgetFile(backend) {
+  try { await fs.unlink(runBudgetPath(backend)); } catch {}
+}
 async function clearAllInProgressMarkers() {
   for (const backend of VALID_BACKENDS) {
     await clearInProgressMarker(backend);
+    await clearRunBudgetFile(backend);
   }
   // Also remove any leftover legacy single-file marker.
   try { await fs.unlink(LEGACY_IN_PROGRESS_FILE); } catch {}
+}
+
+// Refresh the in-progress marker with the live budget snapshot. Called
+// after each cost-bearing usage event. wrapper.swift's Cmd+Q dialog
+// reads arbitrary marker JSON keys, so the new `budget` block is purely
+// additive — existing dialog code that only looks at `pid` / `config`
+// keeps working unchanged.
+async function refreshBudgetMarker(backend, runState) {
+  if (!runState?.tracker) return;
+  const marker = await readInProgressMarker(backend);
+  if (!marker) return;
+  marker.budget = runState.tracker.snapshot();
+  marker.budget.synth_model = runState.synthModel || null;
+  await writeInProgressMarker(backend, marker);
 }
 
 function getRunUsage(runId) {
@@ -1873,33 +2004,174 @@ function getUsageSummary(days = 7) {
   };
 }
 
+// Step 2.1 — duration percentiles for ETA hint. SQLite has no native
+// percentile function, so we pull the duration_ms list for the matching
+// runs and compute p25 / p75 in JS. The runs table doesn't store depth
+// today; the `depth` parameter is accepted but currently ignored so the
+// caller (the panel) can pass it through without us silently filtering
+// on a column that doesn't exist. Sample size N is returned so the
+// client can render "(n=21)" honestly when the interval is loose.
+function getRunEtaPercentiles({ backend, depth: _depth } = {}) {
+  const safeBackend = String(backend || '').toLowerCase();
+  if (safeBackend && !['claude', 'codex'].includes(safeBackend)) {
+    return { backend: safeBackend, sample_n: 0, p25_ms: null, p75_ms: null };
+  }
+  const where = safeBackend ? `WHERE COALESCE(r.backend, 'claude') = ${sq(safeBackend)}` : '';
+  const rows = dbQuery(
+    `SELECT u.duration_ms FROM run_usage u
+     LEFT JOIN runs r ON r.id = u.run_id
+     ${where}
+     ${where ? 'AND' : 'WHERE'} u.duration_ms IS NOT NULL AND u.duration_ms > 0;`
+  );
+  const durations = rows
+    .map((r) => Number(r.duration_ms))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  const n = durations.length;
+  if (n === 0) return { backend: safeBackend, sample_n: 0, p25_ms: null, p75_ms: null };
+  const percentile = (sorted, p) => {
+    if (sorted.length === 1) return sorted[0];
+    const idx = (sorted.length - 1) * p;
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    const frac = idx - lo;
+    return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+  };
+  return {
+    backend: safeBackend,
+    sample_n: n,
+    p25_ms: Math.round(percentile(durations, 0.25)),
+    p75_ms: Math.round(percentile(durations, 0.75)),
+    median_ms: Math.round(percentile(durations, 0.5)),
+  };
+}
+
+// Step 2.1 — proactive GitHub rate-limit poll. Shells out to `gh api
+// rate_limit` and caches the result for 30s so a chatty panel doesn't
+// fork the CLI for every status repaint. Returns the standard payload
+// shape: { search: {limit, remaining, reset}, core: {...}, fetchedAt }.
+let ghRateLimitCache = null;
+let ghRateLimitInFlight = null;
+const GH_RATE_LIMIT_CACHE_MS = 30_000;
+async function getGithubRateLimit() {
+  const now = Date.now();
+  if (ghRateLimitCache && now - ghRateLimitCache.fetchedAt < GH_RATE_LIMIT_CACHE_MS) {
+    return ghRateLimitCache;
+  }
+  if (ghRateLimitInFlight) return ghRateLimitInFlight;
+  ghRateLimitInFlight = (async () => {
+    try {
+      const raw = await new Promise((resolve, reject) => {
+        const child = spawn('gh', ['api', 'rate_limit'], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (b) => (stdout += b.toString('utf-8')));
+        child.stderr.on('data', (b) => (stderr += b.toString('utf-8')));
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code === 0) resolve(stdout);
+          else reject(new Error(stderr.trim() || `gh api rate_limit exited ${code}`));
+        });
+      });
+      const json = JSON.parse(raw);
+      const out = {
+        search: json?.resources?.search || null,
+        core:   json?.resources?.core   || null,
+        graphql: json?.resources?.graphql || null,
+        fetchedAt: Date.now(),
+      };
+      ghRateLimitCache = out;
+      return out;
+    } finally {
+      ghRateLimitInFlight = null;
+    }
+  })();
+  return ghRateLimitInFlight;
+}
+
 function parseStreamLine(raw) {
   const line = raw.trim();
   if (!line) return null;
   try { return JSON.parse(line); } catch { return null; }
 }
 
-const HUNTER_MODELS = { light: 'haiku', balanced: 'haiku', heavy: 'sonnet' };
-const SYNTH_MODELS  = { light: 'haiku', balanced: 'opus',  heavy: 'opus' };
-const ORCH_MODELS   = { light: 'sonnet', balanced: 'sonnet', heavy: 'opus' };
+// Step 2.2 picker registry — single source of truth for model options.
+// Every picker ID in MODEL_OPTIONS resolves to either a Claude CLI --model
+// argument or a Codex {model, reasoning} pair. The frontend reads this
+// table over GET /api/model-options so the UI and the launcher never
+// drift apart.
+const MODEL_OPTIONS = Object.freeze({
+  'sonnet-4.6':     { label: 'Sonnet 4.6',     backend: 'claude', claudeArg: 'sonnet' },
+  'opus-4.7':       { label: 'Opus 4.7',       backend: 'claude', claudeArg: 'claude-opus-4-7' },
+  'opus-4.7-1m':    { label: 'Opus 4.7 (1M)',  backend: 'claude', claudeArg: 'claude-opus-4-7[1m]' },
+  'haiku-4.5':      { label: 'Haiku 4.5',      backend: 'claude', claudeArg: 'haiku' },
+  'gpt-5.5/high':   { label: 'gpt-5.5/high',   backend: 'codex',  codex: { model: 'gpt-5.5', reasoning: 'high'  } },
+  'gpt-5.5/xhigh':  { label: 'gpt-5.5/xhigh',  backend: 'codex',  codex: { model: 'gpt-5.5', reasoning: 'xhigh' } },
+  'gpt-5.4/medium': { label: 'gpt-5.4/medium', backend: 'codex',  codex: { model: 'gpt-5.4', reasoning: 'medium'} },
+  'gpt-5.4/high':   { label: 'gpt-5.4/high',   backend: 'codex',  codex: { model: 'gpt-5.4', reasoning: 'high'  } },
+});
 
-const CODEX_MODELS = {
-  light: {
-    orchestrator: { model: 'gpt-5.5', reasoning: 'high' },
-    hunter: { model: 'gpt-5.4', reasoning: 'medium' },
-    synthesizer: { model: 'gpt-5.5', reasoning: 'high' },
+// Allowed picker IDs per role, per backend. Mixing providers across roles
+// is not supported in Phase 2 (single runtime per hunt — see
+// docs/v2-decisions/budget-and-picker.md).
+const ROLE_OPTIONS = Object.freeze({
+  claude: {
+    orchestrator: ['sonnet-4.6', 'opus-4.7', 'opus-4.7-1m'],
+    scouts:       ['sonnet-4.6', 'haiku-4.5'],
+    synthesis:    ['opus-4.7', 'opus-4.7-1m', 'sonnet-4.6'],
   },
-  balanced: {
-    orchestrator: { model: 'gpt-5.5', reasoning: 'high' },
-    hunter: { model: 'gpt-5.4', reasoning: 'medium' },
-    synthesizer: { model: 'gpt-5.5', reasoning: 'xhigh' },
+  codex: {
+    orchestrator: ['gpt-5.5/high', 'gpt-5.5/xhigh'],
+    scouts:       ['gpt-5.4/medium', 'gpt-5.4/high'],
+    synthesis:    ['gpt-5.5/xhigh', 'gpt-5.5/high'],
   },
-  heavy: {
-    orchestrator: { model: 'gpt-5.5', reasoning: 'xhigh' },
-    hunter: { model: 'gpt-5.4', reasoning: 'high' },
-    synthesizer: { model: 'gpt-5.5', reasoning: 'xhigh' },
+});
+
+// Preset → role trio. Clicking a preset chip in the UI writes these IDs
+// into the three role pickers; the budget split lives separately on the
+// BudgetTracker. Light keeps synth on Sonnet because the $2 synth budget
+// can't fit an Opus pass — "Sonnet for cost-conscious hunts" per the doc.
+const PRESET_MODEL_DEFAULTS = Object.freeze({
+  claude: {
+    light:    { orchestrator: 'sonnet-4.6', scouts: 'haiku-4.5',  synthesis: 'sonnet-4.6' },
+    balanced: { orchestrator: 'sonnet-4.6', scouts: 'sonnet-4.6', synthesis: 'opus-4.7'   },
+    heavy:    { orchestrator: 'opus-4.7',   scouts: 'sonnet-4.6', synthesis: 'opus-4.7'   },
   },
-};
+  codex: {
+    light:    { orchestrator: 'gpt-5.5/high',  scouts: 'gpt-5.4/medium', synthesis: 'gpt-5.5/high'  },
+    balanced: { orchestrator: 'gpt-5.5/high',  scouts: 'gpt-5.4/medium', synthesis: 'gpt-5.5/xhigh' },
+    heavy:    { orchestrator: 'gpt-5.5/xhigh', scouts: 'gpt-5.4/high',   synthesis: 'gpt-5.5/xhigh' },
+  },
+});
+
+// resolveRoleModels(backend, preset, override) — turns the request into the
+// final per-role picker-ID trio. Override values must appear in
+// ROLE_OPTIONS[backend][role]; invalid IDs fall back to the preset default
+// (the launcher never crashes on a typo'd model).
+function resolveRoleModels(backend, preset, override = {}) {
+  const presetTable = PRESET_MODEL_DEFAULTS[backend] || PRESET_MODEL_DEFAULTS.claude;
+  const defaults = presetTable[preset] || presetTable.balanced;
+  const allowed = ROLE_OPTIONS[backend] || ROLE_OPTIONS.claude;
+  const pick = (role) => {
+    const want = override[role];
+    if (want && allowed[role].includes(want)) return want;
+    return defaults[role];
+  };
+  return {
+    orchestrator: pick('orchestrator'),
+    scouts:       pick('scouts'),
+    synthesis:    pick('synthesis'),
+  };
+}
+
+function claudeArgFor(pickerId) {
+  return MODEL_OPTIONS[pickerId]?.claudeArg || pickerId;
+}
+
+function codexPairFor(pickerId, fallback) {
+  return MODEL_OPTIONS[pickerId]?.codex || fallback;
+}
 
 function resolveCodexCommand() {
   if (process.env.CODEX_CLI) return process.env.CODEX_CLI;
@@ -1918,8 +2190,13 @@ function applyPromptReplacements(template, replacements) {
   return prompt;
 }
 
-function buildClaudeLaunch(prompt, preset) {
-  const orchestratorModel = ORCH_MODELS[preset];
+function buildClaudeLaunch(prompt, { orchestratorPickerId, scoutBudgetUsd }) {
+  // The SDK's --max-budget-usd is now the per-pool cap, not a single
+  // run-wide ceiling. We pass the scout pool here; the synth pass is
+  // a separate child process with its own --max-budget-usd. That
+  // separation is what makes "never silently downgrade synthesis"
+  // structural — see docs/v2-decisions/budget-and-picker.md.
+  const claudeArg = claudeArgFor(orchestratorPickerId);
   return {
     command: 'claude',
     args: [
@@ -1928,20 +2205,46 @@ function buildClaudeLaunch(prompt, preset) {
       '--output-format', 'stream-json',
       '--include-partial-messages',
       '--permission-mode', 'bypassPermissions',
-      '--max-budget-usd', MAX_BUDGET_USD,
-      '--model', orchestratorModel,
+      '--max-budget-usd', String(scoutBudgetUsd),
+      '--model', claudeArg,
       '--no-session-persistence',
       prompt,
     ],
-    modelLabel: orchestratorModel,
+    modelLabel: orchestratorPickerId,
     summarizeEvent: summarizeStreamEvent,
     captureUsage: captureUsageFromResult,
     timeoutMs: null,
   };
 }
 
-function buildCodexLaunch(prompt, preset) {
-  const models = CODEX_MODELS[preset] || CODEX_MODELS.balanced;
+// Second-phase invocation. Spawned by the server after the orchestrator
+// exits — uses the reserved synth_budget and the user's chosen synthesis
+// model. The reservation guarantees this call gets to run on the picked
+// model even if scout overran its own pool: scout cannot eat the synth
+// pool because they're separate processes with separate caps.
+function buildSynthLaunch(prompt, { synthPickerId, synthBudgetUsd }) {
+  const claudeArg = claudeArgFor(synthPickerId);
+  return {
+    command: 'claude',
+    args: [
+      '--print',
+      '--verbose',
+      '--output-format', 'stream-json',
+      '--include-partial-messages',
+      '--permission-mode', 'bypassPermissions',
+      '--max-budget-usd', String(synthBudgetUsd),
+      '--model', claudeArg,
+      '--no-session-persistence',
+      prompt,
+    ],
+    modelLabel: synthPickerId,
+    summarizeEvent: summarizeStreamEvent,
+    captureUsage: captureUsageFromResult,
+    timeoutMs: null,
+  };
+}
+
+function buildCodexLaunch(prompt, { orchestratorPair }) {
   return {
     command: resolveCodexCommand(),
     args: [
@@ -1951,12 +2254,12 @@ function buildCodexLaunch(prompt, preset) {
       '--ephemeral',
       '--ignore-user-config',
       '--dangerously-bypass-approvals-and-sandbox',
-      '--model', models.orchestrator.model,
-      '-c', `model_reasoning_effort="${models.orchestrator.reasoning}"`,
+      '--model', orchestratorPair.model,
+      '-c', `model_reasoning_effort="${orchestratorPair.reasoning}"`,
       '-C', ROOT,
       prompt,
     ],
-    modelLabel: `${models.orchestrator.model}/${models.orchestrator.reasoning}`,
+    modelLabel: `${orchestratorPair.model}/${orchestratorPair.reasoning}`,
     summarizeEvent: summarizeCodexEvent,
     captureUsage: captureUsageFromCodexEvent,
     timeoutMs: CODEX_RUN_TIMEOUT_MS,
@@ -1989,6 +2292,22 @@ function summarizeStderrLine(line, backend, run) {
   if (!text) return [];
   if (backend === 'codex') {
     if (text === 'Reading additional input from stdin...') return [];
+    if (/nul byte found|NUL byte|CreateProcess.*Rejected/i.test(text)) {
+      return [makeEvent(EV.NOTICE, {
+        severity: 'warn',
+        source: 'stderr',
+        text: 'Codex rejected one malformed shell command containing an invisible NUL byte. The run can continue from saved checkpoints.',
+        raw: text.slice(0, 300),
+      })];
+    }
+    if (/collab spawn failed: agent thread limit reached|agent thread limit reached/i.test(text)) {
+      return [makeEvent(EV.NOTICE, {
+        severity: 'warn',
+        source: 'stderr',
+        text: 'Codex hit the local subagent limit, so an extra scout was skipped. Already-running scouts can continue.',
+        raw: text.slice(0, 300),
+      })];
+    }
   }
   if (isTransientStderr(text)) {
     return [makeEvent(EV.NOTICE, {
@@ -2000,18 +2319,161 @@ function summarizeStderrLine(line, backend, run) {
   return [makeEvent(EV.ERROR, { source: 'stderr', text: text.slice(0, 300) })];
 }
 
-async function startRun({ topic, depth, preset, backend }) {
-  const safeBackend = VALID_BACKENDS.has(backend) ? backend : 'claude';
+// Route a single per-turn usage record through the budget tracker and
+// emit the right notice/file side-effects when thresholds cross. Called
+// from the orchestrator's stdout pipeline and (later) the synth child's.
+// Codex usage carries no cost number — total_cost_usd is null there, so
+// applyCost(null) silently does nothing and Codex falls back to the
+// wall-clock timeout as its primary safety net.
+async function routeUsageToBudget(backend, usage, runState) {
+  if (!runState?.tracker || !usage) return;
+  const cost = usage.total_cost_usd;
+  if (cost == null || !Number.isFinite(cost) || cost <= 0) {
+    // No cost in this turn — keep the marker fresh anyway so the panel
+    // can show non-cost fields advance (turn counts, tokens).
+    await refreshBudgetMarker(backend, runState);
+    return;
+  }
+  const transitions = runState.tracker.applyCost(cost);
+  // Snapshot ONCE for all of: wind-down file, marker refresh, transition
+  // notices. Keeps the four files in lockstep so a watcher reading any
+  // one of them sees the same numbers.
+  const snap = runState.tracker.snapshot();
+  for (const t of transitions) {
+    if (t.type === 'winddown') {
+      await writeRunBudgetFile(backend, { ...snap, signal: 'winddown' });
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'warn',
+        source: 'budget',
+        signal: 'winddown',
+        text: `budget wind-down — scout at $${snap.scout_spent_usd.toFixed(2)} of $${snap.scout_budget_usd} (${Math.round(WINDDOWN_THRESHOLD * 100)}%); stop spawning new scouts`,
+        budget: snap,
+      }));
+    } else if (t.type === 'scout_cap') {
+      await writeRunBudgetFile(backend, { ...snap, signal: 'scout_cap' });
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'warn',
+        source: 'budget',
+        signal: 'scout_cap',
+        text: `scout budget exhausted — $${snap.scout_spent_usd.toFixed(2)} of $${snap.scout_budget_usd}; finishing in-flight scout and pivoting to synthesis`,
+        budget: snap,
+      }));
+    } else if (t.type === 'hard_cap') {
+      emitEvent(backend, makeEvent(EV.NOTICE, {
+        severity: 'error',
+        source: 'budget',
+        signal: 'hard_cap',
+        text: `hard cap hit — total $${snap.total_spent_usd.toFixed(2)} of $${snap.hard_cap_usd}; terminating`,
+        budget: snap,
+      }));
+      // Kill the active child — orchestrator or synth, whichever is
+      // currently spending. SDK's --max-budget-usd is the SDK-level
+      // backstop, this is the server-level one.
+      const active = runState.phaseSlot === 'synthesis'
+        ? runState.synthChild
+        : runState.child;
+      try { active?.kill('SIGTERM'); } catch {}
+    }
+  }
+  await refreshBudgetMarker(backend, runState);
+}
+
+// Pre-compile assignments for web/hybrid runs. Spawns hunt-tools.mjs
+// synchronously so the orchestrator child boots with a ready assignments.json.
+// Keeps backend selection out of the model's hands. Throws on failure so
+// the caller can decide whether to fall back to the orchestrator-driven path.
+async function precompileAssignments(runId, { searchBackend, topic, depth, preset, backend }) {
+  const runDir = path.join(ROOT, 'digest', 'runs', runId);
+  await fs.mkdir(runDir, { recursive: true });
+  const huntToolsBin = path.join(ROOT, 'scripts', 'hunt-tools.mjs');
+
+  const runHuntTool = (cmd, extraArgs = []) => {
+    const result = spawnSync('node', [huntToolsBin, cmd,
+      '--run-id', runId,
+      '--topic', topic,
+      '--depth', depth,
+      '--preset', preset,
+      '--backend', backend,
+      ...extraArgs,
+    ], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf-8' });
+    if (result.status !== 0) {
+      const msg = (result.stderr || result.stdout || '').trim() || `exit ${result.status}`;
+      throw new Error(`${cmd}: ${msg.split('\n')[0]}`);
+    }
+    return result.stdout.trim();
+  };
+
+  if (searchBackend === 'web') {
+    runHuntTool('compile-assignments-web');
+  } else if (searchBackend === 'hybrid') {
+    // Hybrid: 3 web + 2 github, web first because web is the typical
+    // primary intent when a hybrid backend is chosen explicitly.
+    runHuntTool('compile-assignments-web');
+    const webPath = path.join(runDir, 'assignments.json');
+    const webJson = await fs.readFile(webPath, 'utf-8');
+    runHuntTool('compile-assignments');
+    const ghJson = await fs.readFile(webPath, 'utf-8');
+    const web = JSON.parse(webJson);
+    const gh = JSON.parse(ghJson);
+    const merged = {
+      ...gh,
+      search_backend: 'hybrid',
+      profiles_used: [...new Set([...(gh.profiles_used || []), ...(web.profiles_used || [])])],
+      assignments: [...(web.assignments || []).slice(0, 3), ...(gh.assignments || []).slice(0, 2)],
+    };
+    await fs.writeFile(webPath, JSON.stringify(merged, null, 2));
+  }
+
+  // Always run memory-packet + preflight after compile so the orchestrator
+  // boots into a fully-prepared run dir.
+  runHuntTool('memory-packet');
+  spawnSync('node', [huntToolsBin, 'preflight-assignments',
+    '--run-id', runId, '--topic', topic, '--backend', backend,
+  ], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf-8' });
+}
+
+async function startRun({ topic, depth, preset, backend, models, budget }) {
+  if (!VALID_BACKENDS.has(backend)) {
+    throw new Error('backend required: choose claude or codex');
+  }
+  const safeBackend = backend;
   // Per-backend concurrency: only the same backend gets a 409. A Claude
   // hunt and a Codex hunt are allowed to run side-by-side.
   if (activeRuns.has(safeBackend)) {
     throw new Error(`a ${safeBackend} run is already in progress`);
   }
 
-  const safeTopic   = (topic   || '').trim() || 'skills-hunt';
+  let safeTopic     = (topic   || '').trim() || 'skills-hunt';
   const safeDepth   = ['quick', 'standard', 'deep'].includes(depth)   ? depth   : 'standard';
   const safePreset  = ['light', 'balanced', 'heavy'].includes(preset) ? preset  : 'balanced';
-  const codexModels = CODEX_MODELS[safePreset] || CODEX_MODELS.balanced;
+
+  // BACKEND= prefix on the topic is the documented launcher-side hook
+  // for choosing the search backend (see orchestrator/hunt.md, "Search
+  // backend dispatch (v3.2)"). Strip the prefix from the topic and
+  // export REPO_HUNTER_SEARCH_BACKEND so the orchestrator picks the
+  // right compile-assignments command without having to re-parse the
+  // topic string itself.
+  let searchBackend = '';
+  const backendPrefix = /^BACKEND=(web|github|hybrid)\s*:\s*/i.exec(safeTopic);
+  if (backendPrefix) {
+    searchBackend = backendPrefix[1].toLowerCase();
+    safeTopic = safeTopic.slice(backendPrefix[0].length).trim() || 'skills-hunt';
+  }
+
+  // v2 budget split — scout pool + reserved synth pool + finish-in-flight
+  // buffer. Per-role model picker (Step 2.2) feeds into `models`; legacy
+  // preset selection still works when `models` is omitted. The synth pool
+  // only buys anything if synthesis literally runs on the picked model,
+  // so we stash both on runState and the second-phase spawn uses them.
+  const roleModels = resolveRoleModels(safeBackend, safePreset, models || {});
+  const resolvedBudget = resolveBudget(safePreset, budget || {});
+
+  // For Codex, the prompt template's CODEX_*_MODEL placeholders get the
+  // per-role values too. Falls back to the preset defaults if a role's
+  // picker ID isn't a Codex one (e.g. a stale request).
+  const codexOrchestrator = codexPairFor(roleModels.orchestrator, { model: 'gpt-5.5', reasoning: 'high' });
+  const codexHunter       = codexPairFor(roleModels.scouts,       { model: 'gpt-5.4', reasoning: 'medium' });
+  const codexSynthesizer  = codexPairFor(roleModels.synthesis,    { model: 'gpt-5.5', reasoning: 'xhigh' });
 
   // Generate the run timestamp here (seconds granularity so two backends
   // started in the same minute can't collide on digest/runs/<TS>/) and
@@ -2024,25 +2486,68 @@ async function startRun({ topic, depth, preset, backend }) {
   // and silently caused the orchestrator to mint its own drifted timestamp.
   const runId = formatRunTimestamp(new Date());
 
+  // Pre-compile assignments for web/hybrid runs. The orchestrator's setup
+  // step previously did this itself via a shell conditional that read
+  // REPO_HUNTER_SEARCH_BACKEND — but the model would occasionally skip
+  // the conditional and fall through to the GitHub compile-assignments
+  // path, producing GitHub queries for a web hunt and burning preflight
+  // time only to declare no_viable_assignments. Doing it here makes
+  // backend selection deterministic: by the time the orchestrator starts,
+  // assignments.json already exists with the right shape. The env var
+  // REPO_HUNTER_ASSIGNMENTS_PRECOMPILED tells the orchestrator to skip
+  // its own compile call.
+  let assignmentsPrecompiled = false;
+  if (searchBackend === 'web' || searchBackend === 'hybrid') {
+    try {
+      await precompileAssignments(runId, {
+        searchBackend,
+        topic: safeTopic,
+        depth: safeDepth,
+        preset: safePreset,
+        backend: safeBackend,
+      });
+      assignmentsPrecompiled = true;
+    } catch (err) {
+      // Don't fatal-out — fall through to the legacy orchestrator-driven
+      // path. The orchestrator's setup step still has the conditional.
+      console.error(`pre-compile assignments failed (${err.message}); falling back to orchestrator path`);
+    }
+  }
+
   const template = await fs.readFile(safeBackend === 'codex' ? HUNT_CODEX_MD : HUNT_MD, 'utf-8');
   const prompt = applyPromptReplacements(template, {
     TOPIC: safeTopic,
     DEPTH: safeDepth,
     PRESET: safePreset,
-    CODEX_ORCHESTRATOR_MODEL: codexModels.orchestrator.model,
-    CODEX_ORCHESTRATOR_REASONING: codexModels.orchestrator.reasoning,
-    CODEX_HUNTER_MODEL: codexModels.hunter.model,
-    CODEX_HUNTER_REASONING: codexModels.hunter.reasoning,
-    CODEX_SYNTHESIZER_MODEL: codexModels.synthesizer.model,
-    CODEX_SYNTHESIZER_REASONING: codexModels.synthesizer.reasoning,
+    CODEX_ORCHESTRATOR_MODEL: codexOrchestrator.model,
+    CODEX_ORCHESTRATOR_REASONING: codexOrchestrator.reasoning,
+    CODEX_HUNTER_MODEL: codexHunter.model,
+    CODEX_HUNTER_REASONING: codexHunter.reasoning,
+    CODEX_SYNTHESIZER_MODEL: codexSynthesizer.model,
+    CODEX_SYNTHESIZER_REASONING: codexSynthesizer.reasoning,
     CODEX_TIMEOUT_MINUTES: Math.round(CODEX_RUN_TIMEOUT_MS / 60_000),
   });
 
   const launch = safeBackend === 'codex'
-    ? buildCodexLaunch(prompt, safePreset)
-    : buildClaudeLaunch(prompt, safePreset);
+    ? buildCodexLaunch(prompt, { orchestratorPair: codexOrchestrator })
+    : buildClaudeLaunch(prompt, {
+        orchestratorPickerId: roleModels.orchestrator,
+        scoutBudgetUsd: resolvedBudget.scout_usd,
+      });
 
   const startedAt = new Date().toISOString();
+  const childEnv = {
+    ...process.env,
+    REPO_HUNTER_RUN_TS: runId,
+    // Server-driven synthesis is the v2 default for Claude — the
+    // orchestrator skips its inline synth subagent and exits after
+    // final_eval, then the server fires a second `claude --print`
+    // child against the reserved synth pool. Codex still runs synth
+    // inline today (Phase 4 will split that path too).
+    REPO_HUNTER_SYNTH_VIA_SERVER: safeBackend === 'claude' ? '1' : '',
+    ...(searchBackend ? { REPO_HUNTER_SEARCH_BACKEND: searchBackend } : {}),
+    ...(assignmentsPrecompiled ? { REPO_HUNTER_ASSIGNMENTS_PRECOMPILED: '1' } : {}),
+  };
   const child = spawn(launch.command, launch.args, {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -2051,12 +2556,19 @@ async function startRun({ topic, depth, preset, backend }) {
     // `TS="${REPO_HUNTER_RUN_TS:-$(date +%Y-%m-%d-%H%M%S)}"` — the
     // launcher always sets it, the `date` fallback only fires for
     // manual CLI launches outside the viewer.
-    env: { ...process.env, REPO_HUNTER_RUN_TS: runId },
+    env: childEnv,
   });
 
   const runState = {
     runId,
-    config: { topic: safeTopic, depth: safeDepth, preset: safePreset, backend: safeBackend },
+    config: {
+      topic: safeTopic,
+      depth: safeDepth,
+      preset: safePreset,
+      backend: safeBackend,
+      model: launch.modelLabel,
+      models: roleModels,
+    },
     startedAt,
     pid: child.pid,
     events: [],                // structured events buffer (rolling, capped)
@@ -2071,11 +2583,24 @@ async function startRun({ topic, depth, preset, backend }) {
       codexAgentLabels: new Map(),
     },
     modelLabel: launch.modelLabel,
+    synthModel: roleModels.synthesis,
     phase: null,               // last known phase from state.json
     phaseHistory: [],           // [{phase, status, ts}] in arrival order
     lastEventAt: Date.now(),    // for heartbeat
     scoutsInFlight: 0,
+    activeScoutIds: new Set(),
+    activeScoutLabels: new Set(),
     candidatesCount: 0,
+    // Budget accounting — v2's never-degrade-synthesis core. The
+    // tracker accumulates total_cost_usd from every `result` event,
+    // fires winddown / scout_cap / hard_cap transitions exactly once,
+    // and exposes a snapshot for the marker / run-budget file.
+    tracker: new BudgetTracker(resolvedBudget),
+    childEnv,
+    launchArgs: launch.args,
+    phaseSlot: 'orchestrator', // 'orchestrator' | 'synthesis'
+    synthChild: null,
+    synthLaunched: false,
   };
   activeRuns.set(safeBackend, runState);
 
@@ -2094,12 +2619,16 @@ async function startRun({ topic, depth, preset, backend }) {
 
   // Cross-process marker — wrapper reads these on quit to show a
   // confirmation dialog and to enumerate all in-flight hunts. One file
-  // per backend; the wrapper scans state/in-progress.*.json.
+  // per backend; the wrapper scans state/in-progress.*.json. The
+  // `budget` block is the v2 addition: live scout/synth spend so the
+  // Cmd+Q dialog and any future watcher can show "$0.42 of $11 used".
+  // wrapper.swift reads named keys only, so adding fields is safe.
   writeInProgressMarker(safeBackend, {
     runId,
     pid: child.pid,
     started_at: startedAt,
     config: runState.config,
+    budget: { ...runState.tracker.snapshot(), synth_model: runState.synthModel },
   });
 
   broadcast('start', { backend: safeBackend, runId, config: runState.config, startedAt, status: 'running' });
@@ -2115,6 +2644,7 @@ async function startRun({ topic, depth, preset, backend }) {
     depth: safeDepth,
     preset: safePreset,
     model: launch.modelLabel,
+    models: roleModels,
   }));
 
   // Phase polling: state.json is the authoritative phase source. Watch for
@@ -2140,6 +2670,11 @@ async function startRun({ topic, depth, preset, backend }) {
           duration_ms: usage.duration_ms ?? Date.now() - new Date(startedAt).getTime(),
         };
         appendRunUsageEvent(safeBackend, cur.usage, 'stream').catch(() => {});
+        // Route per-turn cost through the v2 budget tracker. The
+        // helper fires wind-down / scout-cap / hard-cap transitions
+        // and refreshes the marker so wrapper.swift + UI see live
+        // spend.
+        routeUsageToBudget(safeBackend, usage, cur).catch(() => {});
       }
       const events = launch.summarizeEvent(evt, runState.parserCtx);
       for (const ev of events) emitEvent(safeBackend, ev);
@@ -2174,18 +2709,68 @@ async function startRun({ topic, depth, preset, backend }) {
       await persistRunBackend(safeBackend);
       await persistRunTopic(safeBackend, snapshot.config.topic);
       if (snapshot.usage) await persistRunUsage(safeBackend, snapshot.usage);
+    }
+
+    // v2 synthesis trigger. For Claude, the orchestrator exits after
+    // final_eval and the server fires a separate `claude --print`
+    // child against the reserved synth pool. Conditions for skipping:
+    //   - Codex backend (synthesis runs inline today; Phase 4)
+    //   - DEPTH=quick (no synth pass)
+    //   - Already paused/cancelling/hard-capped — finalize as normal
+    //   - Synthesis already ran (defensive — shouldn't happen)
+    const pausedExit = snapshot?.status === 'paused';
+    const cancelling = snapshot?.status === 'cancelling';
+    const hardCapped = snapshot?.tracker?.hardCapFired;
+    const shouldFireSynth =
+      snapshot &&
+      safeBackend === 'claude' &&
+      !pausedExit &&
+      !cancelling &&
+      !hardCapped &&
+      !snapshot.synthLaunched &&
+      snapshot.config.depth !== 'quick';
+
+    if (shouldFireSynth) {
+      try {
+        await launchSynthesisPhase(safeBackend, snapshot, startedAt);
+        // launchSynthesisPhase wires its own exit handler that finalizes
+        // the run. Return early — orchestrator's finalize path is the
+        // wrong one once we've handed off to synth.
+        return;
+      } catch (err) {
+        emitEvent(safeBackend, makeEvent(EV.ERROR, {
+          source: 'synth-launch',
+          text: `failed to launch synthesis phase: ${err.message}`,
+        }));
+        // Fall through to the normal finalize path below.
+      }
+    }
+
+    if (snapshot) {
       await persistRunLogs(safeBackend, snapshot.events, snapshot.config);
     }
     await clearInProgressMarker(safeBackend);
-    // If status was set to 'paused' before exit, surface that to the client
-    // so the panel renders the resume affordance instead of the closer card.
-    const pausedExit = snapshot?.status === 'paused';
+    await clearRunBudgetFile(safeBackend);
+    // Map exit reason → closer status. The old code reported every
+    // non-paused exit as 'completed' — a crash, OOM, or non-zero exit
+    // would render the green "Hunt complete" closer card. Truth ranking:
+    //   paused-set-before-exit → paused (resume affordance)
+    //   status was cancelling → cancelled (user-initiated stop)
+    //   signal-driven exit    → cancelled (SIGTERM, SIGKILL)
+    //   non-zero exit code    → errored (crash, OOM, throw)
+    //   else                  → completed
+    const finalStatus =
+      pausedExit          ? 'paused'
+      : cancelling        ? 'cancelled'
+      : signal            ? 'cancelled'
+      : code !== 0        ? 'errored'
+      :                     'completed';
     broadcast('done', {
       backend: safeBackend,
       code,
       signal,
       durationMs: Date.now() - new Date(startedAt).getTime(),
-      status: pausedExit ? 'paused' : 'completed',
+      status: finalStatus,
     });
     activeRuns.delete(safeBackend);
   });
@@ -2197,16 +2782,279 @@ async function startRun({ topic, depth, preset, backend }) {
     emitEvent(safeBackend, makeEvent(EV.ERROR, { source: 'spawn', text: err.message }));
     broadcast('done', { backend: safeBackend, code: -1, error: err.message, status: 'errored' });
     await clearInProgressMarker(safeBackend);
+    await clearRunBudgetFile(safeBackend);
     activeRuns.delete(safeBackend);
   });
 
   return runState;
 }
 
+// Spawn the synthesis pass as a separate `claude --print` child against
+// the reserved synth_budget. This is the structural enforcement of
+// "never silently downgrade synthesis": the synth model runs in its own
+// process with its own --max-budget-usd cap, so a scout overrun cannot
+// eat into it. If the synth budget is exhausted at start (because scout
+// blew through both pools), we surface a loud error event and abort
+// instead of running synth on a degraded budget.
+async function launchSynthesisPhase(backend, runState, runStartedAt) {
+  if (backend !== 'claude') return;  // codex inline path; Phase 4 splits it
+
+  const synthModel = runState.synthModel;
+  const synthBudget = runState.tracker.budget.synth_usd;
+
+  if (!runState.tracker.synthReservationIntact()) {
+    // Scout overran into the synth reservation. The strict-by-design
+    // contract from the decision doc kicks in: no silent fallback. We
+    // surface a clear error and finalize the run without synthesis.
+    emitEvent(backend, makeEvent(EV.ERROR, {
+      source: 'budget',
+      signal: 'synth_reservation_breached',
+      text: `synthesis aborted — scout overran ($${runState.tracker.scoutSpend.toFixed(2)} > scout budget $${runState.tracker.budget.scout_usd}); refusing to downgrade synth model`,
+      budget: runState.tracker.snapshot(),
+    }));
+    await persistRunLogs(backend, runState.events, runState.config);
+    await clearInProgressMarker(backend);
+    await clearRunBudgetFile(backend);
+    broadcast('done', {
+      backend,
+      code: 0,
+      signal: null,
+      durationMs: Date.now() - new Date(runStartedAt).getTime(),
+      status: 'completed-without-synth',
+    });
+    activeRuns.delete(backend);
+    return;
+  }
+
+  // Flip the tracker phase so any further cost-bearing turns charge
+  // the synth pool, not scout.
+  runState.tracker.enterSynthesis();
+  runState.phaseSlot = 'synthesis';
+  runState.synthLaunched = true;
+
+  // Load the synth prompt template and substitute the run timestamp.
+  const synthTemplatePath = path.join(ROOT, 'orchestrator', 'synth.md');
+  let synthPrompt;
+  try {
+    const tpl = await fs.readFile(synthTemplatePath, 'utf-8');
+    synthPrompt = applyPromptReplacements(tpl, {
+      RUN_TS: runState.runId,
+      TIMESTAMP: runState.runId,
+    });
+  } catch (e) {
+    emitEvent(backend, makeEvent(EV.ERROR, {
+      source: 'synth-launch',
+      text: `synth.md template missing or unreadable: ${e.message}`,
+    }));
+    await persistRunLogs(backend, runState.events, runState.config);
+    await clearInProgressMarker(backend);
+    await clearRunBudgetFile(backend);
+    broadcast('done', { backend, code: 1, status: 'errored' });
+    activeRuns.delete(backend);
+    return;
+  }
+
+  const launch = buildSynthLaunch(synthPrompt, {
+    synthPickerId: synthModel,
+    synthBudgetUsd: synthBudget,
+  });
+  const synthLabel = MODEL_OPTIONS[synthModel]?.label || synthModel;
+
+  emitEvent(backend, makeEvent(EV.NOTICE, {
+    severity: 'info',
+    source: 'budget',
+    signal: 'synth_start',
+    text: `synthesis pass starting on ${synthLabel} with $${synthBudget} reserved`,
+    model: synthModel,
+    model_label: synthLabel,
+    role: 'synthesis',
+    budget: runState.tracker.snapshot(),
+  }));
+
+  const synthChild = spawn(launch.command, launch.args, {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: runState.childEnv,
+  });
+  runState.synthChild = synthChild;
+  // Update the marker so wrapper.swift sees the new child's pid + model.
+  await writeInProgressMarker(backend, {
+    runId: runState.runId,
+    pid: synthChild.pid,
+    started_at: runState.startedAt,
+    config: runState.config,
+    phase: 'synthesis',
+    budget: { ...runState.tracker.snapshot(), synth_model: synthModel },
+  });
+
+  let synthBuffer = '';
+  synthChild.stdout.on('data', (chunk) => {
+    synthBuffer += chunk.toString('utf-8');
+    let idx;
+    while ((idx = synthBuffer.indexOf('\n')) !== -1) {
+      const raw = synthBuffer.slice(0, idx);
+      synthBuffer = synthBuffer.slice(idx + 1);
+      const evt = parseStreamLine(raw);
+      if (!evt) continue;
+      const usage = launch.captureUsage(evt);
+      const cur = activeRuns.get(backend);
+      if (usage && cur) {
+        cur.usage = {
+          ...usage,
+          duration_ms: usage.duration_ms ?? Date.now() - new Date(runStartedAt).getTime(),
+        };
+        appendRunUsageEvent(backend, cur.usage, 'synth-stream').catch(() => {});
+        routeUsageToBudget(backend, usage, cur).catch(() => {});
+      }
+      const events = launch.summarizeEvent(evt, runState.parserCtx);
+      for (const ev of events) emitEvent(backend, ev);
+    }
+  });
+
+  let synthStderr = '';
+  synthChild.stderr.on('data', (chunk) => {
+    synthStderr += chunk.toString('utf-8');
+    let idx;
+    while ((idx = synthStderr.indexOf('\n')) !== -1) {
+      const raw = synthStderr.slice(0, idx);
+      synthStderr = synthStderr.slice(idx + 1);
+      for (const ev of summarizeStderrLine(raw, backend, activeRuns.get(backend))) {
+        emitEvent(backend, ev);
+      }
+    }
+  });
+
+  synthChild.on('exit', async (code, signal) => {
+    const tail = synthStderr.trim();
+    if (tail) {
+      for (const ev of summarizeStderrLine(tail, backend, activeRuns.get(backend))) {
+        emitEvent(backend, ev);
+      }
+    }
+    emitEvent(backend, makeEvent(EV.EXIT, { code, signal: signal ?? null, phase: 'synthesis' }));
+    const snapshot = activeRuns.get(backend);
+
+    // Synth overrun: ship whatever partial synthesis landed with a
+    // loud warn notice. Never swap models.
+    if (snapshot?.tracker) {
+      const snap = snapshot.tracker.snapshot();
+      if (snap.synth_spent_usd > snap.synth_budget_usd) {
+        emitEvent(backend, makeEvent(EV.NOTICE, {
+          severity: 'warn',
+          source: 'budget',
+          signal: 'synth_overrun',
+          text: `synthesis exceeded reserved pool ($${snap.synth_spent_usd.toFixed(2)} > $${snap.synth_budget_usd}); shipping partial synthesis`,
+          budget: snap,
+        }));
+      }
+    }
+
+    if (snapshot) {
+      if (snapshot.usage) await persistRunUsage(backend, snapshot.usage);
+      await persistRunLogs(backend, snapshot.events, snapshot.config);
+    }
+    await clearInProgressMarker(backend);
+    await clearRunBudgetFile(backend);
+    // Same truth-ranking as the orchestrator exit handler: cancelling →
+    // cancelled, signal → cancelled, non-zero → errored, else completed.
+    // Keeps the closer card honest for stops that arrive during synth.
+    const cancellingSynth = snapshot?.status === 'cancelling';
+    const synthStatus =
+      cancellingSynth ? 'cancelled'
+      : signal        ? 'cancelled'
+      : code !== 0    ? 'errored'
+      :                 'completed';
+    broadcast('done', {
+      backend,
+      code,
+      signal,
+      durationMs: Date.now() - new Date(runStartedAt).getTime(),
+      status: synthStatus,
+    });
+    activeRuns.delete(backend);
+  });
+
+  synthChild.on('error', async (err) => {
+    emitEvent(backend, makeEvent(EV.ERROR, { source: 'synth-spawn', text: err.message }));
+    await persistRunLogs(backend, runState.events, runState.config);
+    await clearInProgressMarker(backend);
+    await clearRunBudgetFile(backend);
+    broadcast('done', { backend, code: -1, error: err.message, status: 'errored' });
+    activeRuns.delete(backend);
+  });
+}
+
 // emitEvent is the funnel for everything reaching the panel. It also
 // updates derived per-run state (heartbeat timestamp, scouts-in-flight
 // counter, scout name table, spawn timestamps) so /api/runs/current can
 // serve fresh truth without re-deriving from the buffer on every poll.
+function trackScoutStarted(run, payload = {}) {
+  if (!run) return;
+  if (!run.activeScoutIds) run.activeScoutIds = new Set();
+  if (!run.activeScoutLabels) run.activeScoutLabels = new Set();
+  if (!run.activeScoutIdToLabel) run.activeScoutIdToLabel = new Map();
+  if (!run.activeScoutLabelToIds) run.activeScoutLabelToIds = new Map();
+  const id = payload.agent_id || null;
+  const label = payload.agent_label || payload.label || null;
+  if ((id && run.activeScoutIds.has(id)) || (label && run.activeScoutLabels.has(label))) return;
+  if (id) run.activeScoutIds.add(id);
+  if (label) run.activeScoutLabels.add(label);
+  if (id && label) {
+    run.activeScoutIdToLabel.set(id, label);
+    const ids = run.activeScoutLabelToIds.get(label) || new Set();
+    ids.add(id);
+    run.activeScoutLabelToIds.set(label, ids);
+  }
+  run.scoutsInFlight += 1;
+}
+
+function trackScoutFinished(run, payload = {}) {
+  if (!run) return;
+  if (!run.activeScoutIds) run.activeScoutIds = new Set();
+  if (!run.activeScoutLabels) run.activeScoutLabels = new Set();
+  if (!run.activeScoutIdToLabel) run.activeScoutIdToLabel = new Map();
+  if (!run.activeScoutLabelToIds) run.activeScoutLabelToIds = new Map();
+  const id = payload.agent_id || payload.agentId || null;
+  const label = payload.agent_label || payload.agentLabel || payload.scout_id || payload.scoutId || null;
+  let matched = false;
+  if (id && run.activeScoutIds.delete(id)) {
+    matched = true;
+    const linkedLabel = run.activeScoutIdToLabel.get(id);
+    run.activeScoutIdToLabel.delete(id);
+    if (linkedLabel) {
+      const ids = run.activeScoutLabelToIds.get(linkedLabel);
+      if (ids) {
+        ids.delete(id);
+        if (!ids.size) {
+          run.activeScoutLabelToIds.delete(linkedLabel);
+          run.activeScoutLabels.delete(linkedLabel);
+        }
+      }
+    }
+  }
+  if (label && run.activeScoutLabels.delete(label)) {
+    matched = true;
+    const ids = run.activeScoutLabelToIds.get(label);
+    if (ids) {
+      for (const linkedId of ids) {
+        run.activeScoutIds.delete(linkedId);
+        run.activeScoutIdToLabel.delete(linkedId);
+      }
+      run.activeScoutLabelToIds.delete(label);
+    }
+  }
+  if (matched || (!run.activeScoutIds.size && !run.activeScoutLabels.size && run.scoutsInFlight > 0)) {
+    run.scoutsInFlight = Math.max(0, run.scoutsInFlight - 1);
+  }
+}
+
+function trackScoutFinishedFromCandidateLine(rawLine, run) {
+  try {
+    const row = JSON.parse(rawLine);
+    if (row?.scout_id) trackScoutFinished(run, { scout_id: row.scout_id });
+  } catch {}
+}
+
 function emitEvent(backend, ev) {
   const run = activeRuns.get(backend);
   if (!run) return;
@@ -2215,15 +3063,13 @@ function emitEvent(backend, ev) {
     // Codex emits a "pending" spawn followed by the same logical spawn with a
     // real receiver thread id (ready=true). Only count the second one so the
     // counter doesn't double-bounce. Claude has one Task tool_use per agent.
-    if (run.config.backend === 'codex') {
-      if (ev.payload?.ready) run.scoutsInFlight += 1;
-    } else {
-      run.scoutsInFlight += 1;
-    }
     // Assign a name (or pick up the existing one for this id) and stamp
     // the spawn time. AGENT_RETURN reads spawnAt to compute "out for 3m".
     const name = assignScoutName(run, ev);
     if (name) ev.payload.agent_name = name;
+    if (run.config.backend !== 'codex' || ev.payload?.ready) {
+      trackScoutStarted(run, ev.payload);
+    }
     if (!run.spawnTimes) run.spawnTimes = new Map();
     if (ev.payload?.agent_id && !run.spawnTimes.has(ev.payload.agent_id)) {
       run.spawnTimes.set(ev.payload.agent_id, Date.now());
@@ -2232,7 +3078,7 @@ function emitEvent(backend, ev) {
     // we operate at (a few dozen per run, max).
     persistScoutNames(run);
   } else if (ev.type === EV.AGENT_RETURN) {
-    run.scoutsInFlight = Math.max(0, run.scoutsInFlight - 1);
+    trackScoutFinished(run, ev.payload);
     // Resolve the scout's name from the per-run table (set at spawn).
     const name = lookupScoutName(run, ev.payload?.agent_id);
     if (name) ev.payload.agent_name = name;
@@ -2266,7 +3112,11 @@ function cancelRun(backend) {
   const run = activeRuns.get(backend);
   if (!run) return false;
   run.status = 'cancelling';
-  try { run.child.kill('SIGTERM'); } catch {}
+  // Kill whichever child is currently spending. After the orchestrator
+  // hands off to synthesis the original `child` may already be dead;
+  // the synth child is now the active one.
+  try { run.child?.kill('SIGTERM'); } catch {}
+  try { run.synthChild?.kill('SIGTERM'); } catch {}
   emitEvent(backend, makeEvent(EV.NOTICE, { severity: 'warn', text: 'cancellation requested' }));
   return true;
 }
@@ -2402,6 +3252,10 @@ async function resumeRun(runId, backend) {
     preset:  pausedCfg?.preset  || fallbackConfig.preset,
     backend: safeBackend,
     topic:   `RESUME=${runId}`,
+    // Preserve the original picker trio across resumes — without this, a
+    // user who launched on Opus synth would silently restart on whatever
+    // the preset's default model happens to be.
+    models:  pausedCfg?.models || undefined,
   };
   // Remove the sentinel so a successful resume drops the "paused" badge
   // immediately — the new run is the authoritative ledger from here on.
@@ -2409,24 +3263,56 @@ async function resumeRun(runId, backend) {
   return await startRun(merged);
 }
 
-function pauseRun(backend) {
+async function pauseRun(backend) {
   const run = activeRuns.get(backend);
-  if (!run) return false;
-  if (run.status !== 'running') return false;
-  run.status = 'paused';
+  if (!run) return { paused: false, reason: 'no-active-run' };
+  if (run.status !== 'running') return { paused: false, reason: `status:${run.status}` };
   // Drop a sentinel into the run dir so a page reload after pause still
-  // surfaces the Resume affordance. resumeRun() removes it. Asynchronous
-  // intentionally — pause shouldn't wait on the disk write.
-  fs.writeFile(
-    path.join(DIGEST, run.runId, 'paused.json'),
-    JSON.stringify({ paused_at: new Date().toISOString(), backend, config: run.config }, null, 2),
-  ).catch(() => {});
+  // surfaces the Resume affordance. resumeRun() removes it. Awaited
+  // (not fire-and-forget) because if the write fails, the panel must NOT
+  // claim "paused" — without the sentinel, a reload would lose the resume
+  // affordance and the user would have no way back to this run. Latency
+  // cost is a single fs.writeFile; pause is rare enough that it doesn't
+  // matter.
+  try {
+    await fs.writeFile(
+      path.join(DIGEST, run.runId, 'paused.json'),
+      JSON.stringify({ paused_at: new Date().toISOString(), backend, config: run.config }, null, 2),
+    );
+  } catch (err) {
+    emitEvent(backend, makeEvent(EV.ERROR, {
+      source: 'pause',
+      text: `pause failed — could not write paused.json: ${err.message}`,
+    }));
+    return { paused: false, reason: 'sentinel-write-failed', error: err.message };
+  }
+  run.status = 'paused';
   // SIGTERM is graceful — the orchestrator's checkpoints (state.json,
   // candidates.ndjson, scout/*.json) are already on disk, so the resume
   // path picks up exactly where this leaves off.
   try { run.child.kill('SIGTERM'); } catch {}
   emitEvent(backend, makeEvent(EV.NOTICE, { severity: 'info', text: 'paused — run will resume from checkpoints' }));
-  return true;
+  return { paused: true };
+}
+
+function phaseOrderForRun(config = {}) {
+  if (config.depth === 'quick') return ['setup', 'wave1', 'final_eval'];
+  if (config.depth === 'deep') return ['setup', 'wave1', 'wave2_refined', 'wave2_walkers', 'wave3', 'final_eval', 'synthesis'];
+  return ['setup', 'wave1', 'wave2_refined', 'wave2_walkers', 'final_eval', 'synthesis'];
+}
+
+function isPhaseComplete(state, phase) {
+  return Boolean(state?.[`${phase}_complete`]);
+}
+
+function deriveLivePhase(state, config = {}) {
+  if (!state) return null;
+  const order = phaseOrderForRun(config);
+  for (const phase of order) {
+    if (!isPhaseComplete(state, phase)) return phase;
+  }
+  if (order.includes(state.phase)) return state.phase;
+  return order[order.length - 1] || state.phase || null;
 }
 
 // state.json watcher — polled, not fs.watch, because fs.watch cross-platform
@@ -2437,7 +3323,7 @@ function pauseRun(backend) {
 const phaseWatchers = new Map();
 function startPhaseWatcher(backend, runId) {
   const stateFile = path.join(DIGEST, runId, 'state.json');
-  let lastPhase = null;
+  let lastDerivedPhase = null;
   let lastCompleteSignature = '';
   const tick = async () => {
     const raw = await safeRead(stateFile);
@@ -2452,12 +3338,6 @@ function startPhaseWatcher(backend, runId) {
       .filter((k) => k.endsWith('_complete') && s[k] === true)
       .sort()
       .join('|');
-    if (s.phase && s.phase !== lastPhase) {
-      lastPhase = s.phase;
-      run.phase = s.phase;
-      run.phaseHistory.push({ phase: s.phase, status: 'started', ts: s.updated_at || new Date().toISOString() });
-      emitEvent(backend, makeEvent(EV.PHASE, { phase: s.phase, status: 'started' }));
-    }
     if (completes !== lastCompleteSignature) {
       // Find newly-completed phases (set difference). Emit one event per.
       const before = new Set(lastCompleteSignature ? lastCompleteSignature.split('|') : []);
@@ -2469,6 +3349,15 @@ function startPhaseWatcher(backend, runId) {
         emitEvent(backend, makeEvent(EV.PHASE, { phase, status: 'done' }));
       }
       lastCompleteSignature = completes;
+    }
+    const derivedPhase = deriveLivePhase(s, run.config);
+    if (derivedPhase) run.phase = derivedPhase;
+    if (derivedPhase && derivedPhase !== lastDerivedPhase) {
+      lastDerivedPhase = derivedPhase;
+      if (!isPhaseComplete(s, derivedPhase)) {
+        run.phaseHistory.push({ phase: derivedPhase, status: 'started', ts: s.updated_at || new Date().toISOString() });
+        emitEvent(backend, makeEvent(EV.PHASE, { phase: derivedPhase, status: 'started' }));
+      }
     }
     // Tail candidates.ndjson — every new line is a scout return that
     // dropped one or more candidates on disk. Each candidate inside a
@@ -2482,6 +3371,7 @@ function startPhaseWatcher(backend, runId) {
       const seen = run.candidatesSeenLines || 0;
       if (lines.length > seen) {
         for (let i = seen; i < lines.length; i += 1) {
+          trackScoutFinishedFromCandidateLine(lines[i], run);
           const events = parseCandidateLine(lines[i], run);
           for (const ev of events) emitEvent(backend, ev);
         }
@@ -2577,13 +3467,30 @@ function pickRepoUrl(c) {
   return null;
 }
 function pickSourceKey(c) {
-  // owner/repo:path. Best-effort — meta.json's source_key is the
-  // canonical one once final_eval runs; here we reconstruct from
-  // whatever the scout already exposed.
-  const repo = pickRepoLabel(c);
-  const p = typeof c.path === 'string' ? c.path : null;
-  if (repo && p) return `${repo}:${p}`;
-  if (repo) return repo;
+  // Mirrors scripts/search-tool.mjs:deriveSourceKey — the canonical key
+  // that ends up on gem.source_key once final_eval runs. The chip-click
+  // handler queries `.gem-card[data-source-key="..."]`, so any other
+  // shape will silently miss every card. Two canonical shapes:
+  //   - repo present → `${repo}:${path || '.repo'}`
+  //   - no repo     → null  (chip click degrades to log-row scroll only)
+  // The bare `owner/repo` form is deliberately not emitted any more — it
+  // was the symptom that prompted this fix.
+  const repo = pickCanonicalRepo(c);
+  if (!repo) return null;
+  const p = typeof c.path === 'string' && c.path.trim() ? c.path.trim() : '.repo';
+  return `${repo}:${p}`;
+}
+// Like pickRepoLabel but tightened to canonical owner/repo only — no
+// title fallback (a title isn't a key), no truncation. Returns null when
+// we can't be sure we have a real owner/repo handle.
+function pickCanonicalRepo(c) {
+  if (typeof c.repo === 'string' && /^[^/\s]+\/[^/\s]+$/.test(c.repo)) return c.repo;
+  if (typeof c.full_name === 'string' && /^[^/\s]+\/[^/\s]+$/.test(c.full_name)) return c.full_name;
+  if (c.owner && c.repo_name) return `${c.owner}/${c.repo_name}`;
+  if (typeof c.url === 'string') {
+    const m = /github\.com\/([^/]+\/[^/]+?)(?:\.git)?(?:[/#?]|$)/.exec(c.url);
+    if (m) return m[1];
+  }
   return null;
 }
 function numOrNull(x) {
@@ -2628,6 +3535,19 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/runs') {
       return send(res, 200, await listRuns());
     }
+    if (u.pathname === '/api/model-options' && req.method === 'GET') {
+      // Picker registry — frontend hydrates the role selects + preset
+      // chips from this so the picker UI and the launcher never drift.
+      const options = {};
+      for (const [id, meta] of Object.entries(MODEL_OPTIONS)) {
+        options[id] = { label: meta.label, backend: meta.backend };
+      }
+      return send(res, 200, {
+        options,
+        roles: ROLE_OPTIONS,
+        presets: PRESET_MODEL_DEFAULTS,
+      });
+    }
     if (u.pathname === '/api/runs/new' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
@@ -2666,6 +3586,11 @@ const server = http.createServer(async (req, res) => {
           scoutsInFlight: r.scoutsInFlight,
           candidatesCount: r.candidatesCount,
           lastEventAt: r.lastEventAt,
+          // Step 2.1 — surface the budget snapshot to the client so the
+          // cap-progress vital can render the authoritative spend total.
+          // BudgetTracker.snapshot() already lives in the runState; this
+          // is just the missing wire to the panel.
+          budget: r.tracker?.snapshot?.() ?? null,
           // Replay slice — small enough that the polling loop's reconcile
           // path stays cheap, big enough to reseed an empty panel.
           events: r.events.slice(-100),
@@ -2682,10 +3607,17 @@ const server = http.createServer(async (req, res) => {
       // Graceful pause: SIGTERM the orchestrator. Its checkpoints (state.json,
       // candidates.ndjson, scouts/*.json) are already on disk, so resuming
       // later picks up where this leaves off via scripts/resume-run.sh.
+      // pauseRun now AWAITS the sentinel write — if it fails, we must
+      // surface a real error to the panel, not optimistically claim paused.
       const backend = u.query.backend;
       if (!backend) return send(res, 400, { error: 'backend query param required' });
-      const did = pauseRun(backend);
-      return send(res, did ? 200 : 404, { paused: did, backend });
+      const result = await pauseRun(backend);
+      if (result.paused) return send(res, 200, { paused: true, backend });
+      if (result.reason === 'no-active-run') return send(res, 404, { paused: false, backend, error: 'no active run' });
+      if (result.reason === 'sentinel-write-failed') {
+        return send(res, 500, { paused: false, backend, error: result.error || 'could not write pause sentinel' });
+      }
+      return send(res, 409, { paused: false, backend, error: result.reason || 'pause refused' });
     }
     if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/resume$/)) && req.method === 'POST') {
       try {
@@ -2774,6 +3706,9 @@ const server = http.createServer(async (req, res) => {
       if (!runTs) return send(res, 400, { error: 'run query param required' });
       return send(res, 200, await getBucketGems(m[1], runTs));
     }
+    if (u.pathname === '/api/review-gems') {
+      return send(res, 200, await getReviewGemsCrossRun());
+    }
     if (u.pathname === '/api/approved-gems') {
       // Cross-run aggregation of approved gems — surfaces in ideas mode
       // alongside actual ideas. Each gem appears once (most recent approval).
@@ -2782,6 +3717,32 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/usage/summary') {
       const days = parseInt(u.query.days ?? '7', 10);
       return send(res, 200, getUsageSummary(Number.isFinite(days) ? days : 7));
+    }
+    if (u.pathname === '/api/eta' && req.method === 'GET') {
+      // Step 2.1 — duration percentiles from finished runs, filtered by
+      // backend (and best-effort by depth if/when the runs schema gains
+      // a depth column). The runs schema currently stores backend but
+      // not depth; the depth filter is therefore passed through and
+      // ignored on the SQL side, with a TODO to revisit once depth is
+      // promoted to a first-class column.
+      const backend = String(u.query.backend || '').toLowerCase();
+      const depth = String(u.query.depth || '');
+      try {
+        const stats = getRunEtaPercentiles({ backend, depth });
+        return send(res, 200, stats);
+      } catch (e) {
+        return send(res, 500, { error: e.message });
+      }
+    }
+    if (u.pathname === '/api/github/rate-limit' && req.method === 'GET') {
+      // Step 2.1 — proactive GH rate-limit poll. Cached for 30s so a
+      // chatty panel doesn't fork `gh` constantly.
+      try {
+        const data = await getGithubRateLimit();
+        return send(res, 200, data);
+      } catch (e) {
+        return send(res, 503, { error: e.message });
+      }
     }
     if (u.pathname === '/api/gems/status' && req.method === 'POST') {
       try {
@@ -2978,12 +3939,16 @@ async function stop(sig) {
   const runs = [...activeRuns.values()];
   for (const r of runs) {
     r.status = 'cancelling';
-    try { r.child.kill('SIGTERM'); } catch {}
+    try { r.child?.kill('SIGTERM'); } catch {}
+    try { r.synthChild?.kill('SIGTERM'); } catch {}
   }
 
   if (runs.length) {
     await Promise.race([
-      Promise.all(runs.map((r) => waitForChildExit(r.child))),
+      Promise.all(runs.flatMap((r) => [
+        r.child   ? waitForChildExit(r.child)      : Promise.resolve(),
+        r.synthChild ? waitForChildExit(r.synthChild) : Promise.resolve(),
+      ])),
       delay(3000),
     ]);
   }

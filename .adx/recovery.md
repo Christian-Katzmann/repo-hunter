@@ -21,22 +21,24 @@ wrote the manifest.
 4. Also clean up the `runs` row if it has no `finished_at`:
    `sqlite3 state/findings.db "DELETE FROM runs WHERE id='<TS>' AND finished_at IS NULL;"`
 
-## Stale `state/in-progress.json` (orphan marker)
+## Stale `state/in-progress.<backend>.json` (orphan marker)
 
-**Symptom**: `state/in-progress.json` exists, the viewer's
-`/api/runs/current` reports `{idle: true}`, and no `claude` process is
-running. Verification probe `marker-not-orphaned` flags this.
+**Symptom**: `state/in-progress.claude.json`,
+`state/in-progress.codex.json`, or legacy `state/in-progress.json` exists,
+the viewer's `/api/runs/current` reports that backend as idle, and no matching
+orchestrator process is running. Verification probe `marker-not-orphaned`
+flags this.
 
 **Cause**: viewer process died mid-hunt without running its cleanup
 path.
 
 **Recovery**:
 - The viewer self-clears stale markers when it boots fresh (see the
-  cleanup block near `viewer/server.mjs:764`). Just restart
-  `node viewer/server.mjs` — the orphan disappears.
+  startup `clearAllInProgressMarkers()` call in `viewer/server.mjs`). Just
+  restart `node viewer/server.mjs` — the orphan disappears.
 - If the viewer is already running and the marker is still there,
-  something is wrong with the cleanup logic — `rm state/in-progress.json`
-  manually and investigate the lifecycle code.
+  something is wrong with the cleanup logic — remove only the stale marker file
+  for the idle backend and investigate the lifecycle code.
 - **Do not delete the marker while a hunt is genuinely running.** That
   defeats the wrapper.swift Cmd+Q dialog.
 
@@ -136,5 +138,5 @@ hunt, even though the orchestrator is clearly running.
 **Cause**: someone removed `--verbose` from the claude spawn args.
 `stream-json` requires `--verbose` to actually emit events.
 
-**Recovery**: restore the flag. `viewer/server.mjs:547-548` is the
-spawn site. The skill's anti-patterns list this explicitly.
+**Recovery**: restore the flag in `buildClaudeLaunch` in `viewer/server.mjs`.
+The skill's anti-patterns list this explicitly.

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "tooling": "socraticode",
+  "tooling_version": null,
+  "indexed_at": "2026-05-07T17:17:32Z",
+  "last_validated": "2026-05-07T17:17:32Z",
+  "embedding": {
+    "model": "nomic-embed-text",
+    "dimensions": 768
+  },
+  "notes": "SocratiCode was already available for this repo during the re-audit: collection status green, 520 indexed chunks, file watcher active, and incremental update found no changed files."
+}

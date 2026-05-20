@@ -1,7 +1,8 @@
 {
   "adx": {
     "audit_history": [
-      ".adx/audit/latest.json"
+      ".adx/audit/latest.json",
+      ".adx/audit/re-audit-2026-05-07T172153Z.json"
     ],
     "claims": {
       "exists": false,
@@ -25,6 +26,7 @@
         "appify-bake-check",
         "marker-not-orphaned",
         "viewer-smoke",
+        "terminal-log-ux-smoke",
         "db-schema-check"
       ],
       "invalid_cwd": [],
@@ -87,12 +89,20 @@
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/claims.jsonl"
       },
       "commands": {
-        "bytes": 9887,
+        "bytes": 10408,
         "empty": false,
         "exists": true,
         "headings": [],
-        "lines": 177,
+        "lines": 189,
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/commands.json"
+      },
+      "computed_layer": {
+        "bytes": 431,
+        "empty": false,
+        "exists": true,
+        "headings": [],
+        "lines": 12,
+        "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/computed-layer.json"
       },
       "journal": {
         "bytes": 0,
@@ -111,19 +121,19 @@
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/tour.json"
       },
       "manifest": {
-        "bytes": 1545,
+        "bytes": 1757,
         "empty": false,
         "exists": true,
         "headings": [],
-        "lines": 39,
+        "lines": 43,
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/adx.json"
       },
       "modules_index": {
-        "bytes": 0,
+        "bytes": 2658,
         "empty": false,
-        "exists": false,
+        "exists": true,
         "headings": [],
-        "lines": 0,
+        "lines": 50,
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/modules/index.json"
       },
       "probes": {
@@ -135,21 +145,23 @@
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/probes.json"
       },
       "readme": {
-        "bytes": 0,
+        "bytes": 927,
         "empty": false,
-        "exists": false,
-        "headings": [],
-        "lines": 0,
+        "exists": true,
+        "headings": [
+          "# ADX Layer"
+        ],
+        "lines": 18,
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/README.md"
       },
       "recovery": {
-        "bytes": 5313,
+        "bytes": 5457,
         "empty": false,
         "exists": true,
         "headings": [
           "# Recovery Notes",
           "## Incomplete digest folder (no manifest.json)",
-          "## Stale `state/in-progress.json` (orphan marker)",
+          "## Stale `state/in-progress.<backend>.json` (orphan marker)",
           "## DB locked / WAL contention",
           "## Baked PROJECT_ROOT drift after repo move",
           "## First launch blocked by Gatekeeper",
@@ -158,11 +170,11 @@
           "## Stray stderr files at repo root",
           "## The `--verbose` / `--output-format=stream-json` pairing"
         ],
-        "lines": 140,
+        "lines": 142,
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/recovery.md"
       },
       "risks": {
-        "bytes": 7681,
+        "bytes": 8637,
         "empty": false,
         "exists": true,
         "headings": [],
@@ -178,7 +190,7 @@
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/workflows/tour.json"
       },
       "verification": {
-        "bytes": 1925,
+        "bytes": 2010,
         "empty": false,
         "exists": true,
         "headings": [],
@@ -186,12 +198,21 @@
         "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/.adx/verification.json"
       }
     },
-    "implementation_receipts": [],
+    "implementation_receipts": [
+      ".adx/implementation/2026-05-03T183648Z.json",
+      ".adx/implementation/2026-05-07T172153Z.json"
+    ],
     "informal_journals": [],
     "json_errors": {},
     "manifest_error": null,
     "manifest_version": 2,
-    "module_cards": [],
+    "module_cards": [
+      ".adx/modules/desktop-wrapper.md",
+      ".adx/modules/orchestrator.md",
+      ".adx/modules/state-db.md",
+      ".adx/modules/viewer-server.md",
+      ".adx/modules/viewer-ui.md"
+    ],
     "rails": [],
     "verification": {
       "error": null,
@@ -227,7 +248,7 @@
   "generated_signals": [],
   "guidance": {
     "AGENTS.md": {
-      "bytes": 3565,
+      "bytes": 5514,
       "empty": false,
       "exists": true,
       "headings": [
@@ -236,9 +257,10 @@
         "## Safest first command",
         "## Operating rules",
         "## Invariants you must not violate",
+        "## Skill-writable stores in this repo",
         "## What this repo does NOT own"
       ],
-      "lines": 81,
+      "lines": 125,
       "path": "/Users/christiankatzmann/Dev/Playground/repo-hunter/AGENTS.md"
     },
     "CLAUDE.md": {
@@ -262,7 +284,7 @@
   "readme_commands": {},
   "readmes": {
     "README.md": {
-      "bytes": 4018,
+      "bytes": 4160,
       "empty": false,
       "exists": true,
       "headings": [
@@ -272,9 +294,8 @@
         "## Hunting other things",
         "## Why no separate \"hunter modes\"",
         "## Running",
-        "# launch the dock app",
-        "# or kick off a hunt directly from terminal",
-        "# or start the viewer alone (no hunt)",
+        "# launch the dock app, then use + new run",
+        "# or start the viewer alone (no hunt), then use + new run",
         "## Layout",
         "## Status"
       ],
@@ -285,11 +306,11 @@
   "root": "/Users/christiankatzmann/Dev/Playground/repo-hunter",
   "scores": {
     "arrive": 4,
-    "change": 3,
-    "compound": 1,
+    "change": 4,
+    "compound": 2,
     "recover": 4,
     "start": 3,
-    "verify": 1
+    "verify": 2
   },
   "source_of_truth": {
     "dev": {
@@ -322,7 +343,8 @@
       "desktop:icons": "APP_NAME='Repo Hunter' APP_SLUG='repo-hunter' bash scripts/desktop-icons.sh",
       "desktop:install": "bash scripts/desktop-install.sh",
       "desktop:quit": "bash scripts/desktop-quit.sh",
-      "start": "node viewer/server.mjs"
+      "start": "node viewer/server.mjs",
+      "test:hunt-tools": "node scripts/hunt-tools-smoke.mjs"
     },
     "signals": [
       "package.json"
@@ -344,7 +366,7 @@
     "state",
     "viewer"
   ],
-  "total": 16,
+  "total": 19,
   "work_loop_hints": {
     "compound": [
       "No ADX journal was found."

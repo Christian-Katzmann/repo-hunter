@@ -1,0 +1,364 @@
+- generic [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]: repo-hunter
+    - navigation "Mode" [ref=e4]:
+      - button "hunts" [ref=e5] [cursor=pointer]
+      - button "ideas" [active] [ref=e6] [cursor=pointer]
+    - text: ▾
+    - generic [ref=e4955]: 7 of 7 ideas
+    - button "Settings" [ref=e16] [cursor=pointer]:
+      - img [ref=e17]
+  - main [ref=e19]:
+    - complementary "Gems" [ref=e20]:
+      - generic [ref=e4956]:
+        - tablist [ref=e4957]:
+          - tab "ideas 7" [selected] [ref=e4958] [cursor=pointer]:
+            - generic [ref=e4959]: ideas
+            - generic [ref=e4960]: "7"
+          - tab "approvals 1" [ref=e4961] [cursor=pointer]:
+            - generic [ref=e4962]: approvals
+            - generic [ref=e4963]: "1"
+        - searchbox "Search ideas" [ref=e4965]
+        - radiogroup "Filter by project" [ref=e4966]:
+          - radio "all 7" [checked] [ref=e4967] [cursor=pointer]:
+            - generic [ref=e4968]: all
+            - generic [ref=e4969]: "7"
+          - radio "statistik-dk 5" [ref=e4970] [cursor=pointer]:
+            - generic [ref=e4971]: statistik-dk
+            - generic [ref=e4972]: "5"
+          - radio "beskæftigelse.dk 4" [ref=e4973] [cursor=pointer]:
+            - generic [ref=e4974]: beskæftigelse.dk
+            - generic [ref=e4975]: "4"
+          - radio "domsdata.dk 3" [ref=e4976] [cursor=pointer]:
+            - generic [ref=e4977]: domsdata.dk
+            - generic [ref=e4978]: "3"
+          - radio "borger-ai-assistent 1" [ref=e4979] [cursor=pointer]:
+            - generic [ref=e4980]: borger-ai-assistent
+            - generic [ref=e4981]: "1"
+        - group "Filter by status (multi-select)" [ref=e4982]:
+          - button "active 0" [pressed] [ref=e4983] [cursor=pointer]:
+            - generic [ref=e4984]: active
+            - generic [ref=e4985]: "0"
+          - button "incubating 7" [pressed] [ref=e4986] [cursor=pointer]:
+            - generic [ref=e4987]: incubating
+            - generic [ref=e4988]: "7"
+          - button "parked 0" [ref=e4989] [cursor=pointer]:
+            - generic [ref=e4990]: parked
+            - generic [ref=e4991]: "0"
+          - button "killed 0" [ref=e4992] [cursor=pointer]:
+            - generic [ref=e4993]: killed
+            - generic [ref=e4994]: "0"
+        - generic [ref=e4995]:
+          - generic [ref=e4996]: "sort:"
+          - button "recent" [ref=e4997] [cursor=pointer]
+          - button "by status" [ref=e4998] [cursor=pointer]
+      - generic [ref=e4999]:
+        - generic [ref=e5000] [cursor=pointer]:
+          - generic [ref=e5001]:
+            - generic [ref=e5002]: Declarative per-field transformation manifests with provenance
+            - generic [ref=e5003]:
+              - generic [ref=e5004]: distill
+              - generic [ref=e5005]: incubating
+          - generic "Replace code-buried data transformations with self-describing manifests where every field carries its source URL, type, label, and update history — so lineage is data, not glue code." [ref=e5006]
+        - generic [ref=e5007] [cursor=pointer]:
+          - generic [ref=e5008]:
+            - generic [ref=e5009]: Move from measurement to task completion (official data → next action)
+            - generic [ref=e5010]:
+              - generic [ref=e5011]: distill
+              - generic [ref=e5012]: incubating
+          - generic "Use official Danish data not as numbers to read but as the next thing a kommune actually has to do — pre-filled status, errors, evidence, and next-actions, one recurring task at a time." [ref=e5013]
+        - generic [ref=e5014] [cursor=pointer]:
+          - generic [ref=e5015]:
+            - generic [ref=e5016]: Folketing and council Q&A as a typed accountability corpus
+            - generic [ref=e5017]:
+              - generic [ref=e5018]: resurrect
+              - generic [ref=e5019]: incubating
+          - generic "Convert public political question-and-answer documents into typed records (who asked, who answered, when, about what) so journalists, researchers, and consultants can search policy history and surface recurring issues." [ref=e5020]
+        - generic [ref=e5021] [cursor=pointer]:
+          - generic [ref=e5022]:
+            - generic [ref=e5023]: Archive-on-fetch ledger so every figure is preservation-attested
+            - generic [ref=e5024]:
+              - generic [ref=e5025]: distill
+              - generic [ref=e5026]: incubating
+          - generic "Every official-data sync also stores an archive proof (Wayback or local snapshot) so any figure in the product can be traced to a preserved snapshot of its source on the day it was fetched." [ref=e5027]
+        - generic [ref=e5028] [cursor=pointer]:
+          - generic [ref=e5029]:
+            - generic [ref=e5030]: Fixed import → flow → export layout for recurring public PDFs
+            - generic [ref=e5031]:
+              - generic [ref=e5032]: distill
+              - generic [ref=e5033]: incubating
+          - generic "Treat every recurring public-PDF source as its own datapackage with a standard folder shape, instead of writing a fresh extraction script per project." [ref=e5034]
+        - generic [ref=e5035] [cursor=pointer]:
+          - generic [ref=e5036]:
+            - generic [ref=e5037]: Per-datapoint trust receipt with visible components
+            - generic [ref=e5038]:
+              - generic [ref=e5039]: distill
+              - generic [ref=e5040]: incubating
+          - generic "Make data credibility visible per figure as a receipt of components (source, freshness, license, API quality, archive proof) — never as a single magic 0–100 score." [ref=e5041]
+        - generic [ref=e5042] [cursor=pointer]:
+          - generic [ref=e5043]:
+            - generic [ref=e5044]: Civic actor graph as the resolution layer before answers
+            - generic [ref=e5045]:
+              - generic [ref=e5046]: distill
+              - generic [ref=e5047]: incubating
+          - generic "Resolve people, organisations, projects, places, and services into a shared actor graph before answering — so an answer can name who is involved, not just what the numbers say." [ref=e5048]
+    - region "Detail" [ref=e21]:
+      - generic [ref=e5049]: Select an idea on the left.
+    - complementary "Notepad" [ref=e23]:
+      - generic [ref=e24]:
+        - generic [ref=e25]: notepad
+        - generic [ref=e26]: Pick a gem to write notes.
+      - text: Capture a thought… auto-saves to digest/notepads/. Visible to /repo-hunter-consultant.
+  - generic [ref=e54]:
+    - separator "Resize log panel" [ref=e55]
+    - text: Waiting…
+    - generic [ref=e56]:
+      - generic [ref=e57]:
+        - generic [ref=e58]: codex
+        - generic [ref=e59]:
+          - 'generic "PROFILE=skills: Domain Name Hunt master prompt/workflow for Danish public-sector domain names. Product: web platform for Danish public-sector DPOs giving a unified queryable view of GDPR/compliance work around behandlingsaktivitet, linking to systems of record such as KMD WorkZone and SharePoint. Constraints: credible Danish public-sector institution, max 16 chars ideally <=12, native Danish, not English/SaaS/AI/cloud-coded, not tightly tied to DPO or GDPR, scalable to broader compliance work such as NIS2, AI Act, ISO 27001. Current working name dataforvaltning.dk. Primary TLD .dk; secondary .com .eu .org. Audience: Danish public-sector compliance professionals and state/defense IT decision-makers. Hunt for domain naming workflows, naming frameworks, brand-clearance prompts, public-sector naming methods, institutional naming taste, availability/trademark/cross-language clearance." [ref=e60]': "Hunting: PROFILE=skills: Domain Name Hunt master prompt/workflow for Danish public-sector domain…"
+          - generic [ref=e61]: Codex·gpt-5.5/high·started 19:46
+        - radiogroup "Log density" [ref=e62]:
+          - button "focus" [pressed] [ref=e63] [cursor=pointer]
+          - button "balance" [ref=e64] [cursor=pointer]
+          - button "full" [ref=e65] [cursor=pointer]
+        - search "Find in visible log" [ref=e66]:
+          - searchbox "Find in visible log rows" [ref=e67]
+          - button "Previous log match" [disabled] [ref=e68]: ↑
+          - button "Next log match" [disabled] [ref=e69]: ↓
+          - button "Clear log search" [disabled] [ref=e70]: ×
+        - group "Copy" [ref=e71]:
+          - button "copy log" [ref=e72] [cursor=pointer]
+          - button "copy summary" [ref=e73] [cursor=pointer]
+          - button "copy diagnostic" [ref=e74] [cursor=pointer]
+        - button "collapse" [ref=e75] [cursor=pointer]
+      - list "Run phases" [ref=e76]:
+        - listitem [ref=e77]: ✓ Setup
+        - generic [ref=e78]: ›
+        - listitem [ref=e79]: Wave 1
+        - generic [ref=e80]: ›
+        - listitem [ref=e81]: Wave 2 refined
+        - generic [ref=e82]: ›
+        - listitem [ref=e83]: Wave 2 walkers
+        - generic [ref=e84]: ›
+        - listitem [ref=e85]: Evaluate
+        - generic [ref=e86]: ›
+        - listitem [ref=e87]: Synthesize
+      - generic [ref=e88]: "Done: Hunt complete."
+      - list "Recent meaningful events" [ref=e89]:
+        - listitem "Jump to this log line" [ref=e90] [cursor=pointer]:
+          - generic [ref=e91]: 19:45
+          - generic [ref=e92]: "Finished: Setup"
+        - listitem "Jump to this log line" [ref=e93] [cursor=pointer]:
+          - generic [ref=e94]: 19:45
+          - generic [ref=e95]: "Now: Wave 1"
+        - listitem "Jump to this log line" [ref=e96] [cursor=pointer]:
+          - generic [ref=e97]: 19:46
+          - generic [ref=e98]: "Result: 990K tokens"
+        - listitem "Jump to this log line" [ref=e99] [cursor=pointer]:
+          - generic [ref=e100]: 19:46
+          - generic [ref=e101]: Process exited cleanly
+      - generic [ref=e103]:
+        - generic [ref=e104]:
+          - generic [ref=e105]: 19:52
+          - generic [ref=e107]: You are a domain naming specialist with taste. Generate a ranked shortlist of
+        - generic [ref=e111]: strong, AVAILABLE domain names for the product described below, then categorize
+        - generic [ref=e115]: the survivors by lens so the user can pick based on the vibe they want.
+        - generic [ref=e119]: "## Inputs (fill these in)"
+        - generic [ref=e123]: "PRODUCT: Web platform that gives Danish public-sector DPOs a unified,"
+        - generic [ref=e127]: queryable view of GDPR compliance work — by treating
+        - generic [ref=e131]: behandlingsaktivitet as the primary object and linking to
+        - generic [ref=e135]: where documents actually live (KMD WorkZone, SharePoint, etc.)
+        - generic [ref=e139]: rather than replacing existing systems of record.
+        - generic [ref=e143]: "CONSTRAINTS: Must feel like a credible Danish public-sector institution,"
+        - generic [ref=e147]: not an external vendor. Max 16 characters, ideally ≤ 12.
+        - generic [ref=e151]: Must read naturally to Danish speakers without explanation.
+        - generic [ref=e155]: Must NOT contain English words, SaaS suffixes, or any
+        - generic [ref=e159]: "\"AI/smart/cloud\" coding. Must NOT be tightly tied to \"DPO\" or"
+        - generic [ref=e163]: "\"GDPR\" — leave room to scale into broader compliance work"
+        - generic [ref=e167]: (NIS2, AI Act, ISO 27001-adjacent) later. Current working name
+        - generic [ref=e171]: "is `dataforvaltning.dk` — match or exceed its public-sector"
+        - generic [ref=e175]: gravity; alternatives welcome if availability or signal is
+        - generic [ref=e179]: "stronger. Danish public-sector vocabulary worth exploring:"
+        - generic [ref=e183]: fortegnelse, tilsyn, overblik, forvaltning, register, sag,
+        - generic [ref=e187]: behandling, virke, råd, hverv.
+        - generic [ref=e191]: "PRIMARY TLD: .dk"
+        - generic [ref=e195]: "SECONDARY TLDS: .com (defensive, international scaling story),"
+        - generic [ref=e199]: .eu (scaling to EU public sector),
+        - generic [ref=e203]: .org (institutional alternative)
+        - generic [ref=e207]: "LANGUAGE: Danish"
+        - generic [ref=e211]: "AUDIENCE: Danish public-sector compliance professionals — DPOs"
+        - generic [ref=e215]: primarily, plus defense and state agency IT decision-makers
+        - generic [ref=e219]: in KMD WorkZone-using organizations. Institutionally
+        - generic [ref=e223]: conservative, allergic to vendor-coded language, reads .dk
+        - generic [ref=e227]: as "professional infrastructure." A name that signals
+        - generic [ref=e231]: "\"external SaaS vendor\" is a procurement red flag. The"
+        - generic [ref=e235]: product will be demoed to people who choose between this
+        - generic [ref=e239]: and OneTrust / Wired Relations — read accordingly.
+        - generic [ref=e243]: "## Your philosophy"
+        - generic [ref=e247]: A great domain is a PLACE, not a PRODUCT. It is THE THING the product does,
+        - generic [ref=e251]: not a metaphor for it. It is ONE real word in the user's language, not a
+        - generic [ref=e255]: portmanteau of two English words. It carries GRAVITY — the audience reads it
+        - generic [ref=e259]: and knows what it is without an explainer. Cleverness is a tax; pay it only
+        - generic [ref=e263]: when the cleverness IS the brand.
+        - generic [ref=e267]: "## Calibration — internalize these pairs before generating"
+        - generic [ref=e271]: "DANISH PUBLIC SECTOR VIBE:"
+        - generic [ref=e275]: ✅ borger.dk — single Danish word, the literal user
+        - generic [ref=e279]: ✅ virk.dk — one syllable, the verb
+        - generic [ref=e283]: ✅ sundhed.dk — the literal noun for "health"
+        - generic [ref=e287]: ✅ beskæftigelse.dk — the Danish word for what the platform serves
+        - generic [ref=e291]: ✅ dataforvaltning.dk — public-sector compound that exists in real Danish
+        - generic [ref=e295]: ❌ JobFlow.dk — English+Danish mongrel + SaaS suffix
+        - generic [ref=e299]: ❌ beskæftigelsesdata.dk — qualifier-stacked, gravity lost
+        - generic [ref=e303]: ❌ SmartCompliance.dk — vendor signal, not place signal
+        - generic [ref=e307]: ❌ DataPilot.dk — generic SaaS suffix
+        - generic [ref=e311]: "❌ MyCompliance.dk — `My*` prefix is universally weak"
+        - generic [ref=e315]: "ENGLISH SAAS DONE WITH RESTRAINT:"
+        - generic [ref=e319]: ✅ linear.app — one ordinary word with implied movement
+        - generic [ref=e323]: ✅ notion.so — one word with implication
+        - generic [ref=e327]: ✅ vercel.com — invented but pronounceable and short
+        - generic [ref=e331]: ✅ stripe.com — one word, evokes the verb without explaining it
+        - generic [ref=e335]: ❌ TaskFlowPro.com — three SaaS clichés stacked
+        - generic [ref=e339]: "❌ EasyInvoiceHub.com — `Easy*` prefix + `*Hub` suffix"
+        - generic [ref=e343]: ❌ CloudConnectPlatform.com — three filler words, no noun
+        - generic [ref=e347]: "DEV TOOL VIBE (.dev / .io / .sh / .build):"
+        - generic [ref=e351]: ✅ bun.sh — one syllable, evokes the verb
+        - generic [ref=e355]: ✅ vite.dev — French word, fast in implication
+        - generic [ref=e359]: ✅ astro.build — single noun, evokes scale
+        - generic [ref=e363]: ✅ htmx.org — initialism that became a word
+        - generic [ref=e367]: ❌ DevToolPro.com — generic on every axis
+        - generic [ref=e371]: ❌ CodeFlowIQ.dev — three failure modes in one name
+        - generic [ref=e375]: "CIVIC / NONPROFIT VIBE (.org / national TLD):"
+        - generic [ref=e379]: ✅ wikipedia.org — coined word, became real
+        - generic [ref=e383]: ✅ archive.org — the literal noun
+        - generic [ref=e387]: ✅ mozilla.org — invented but evocative
+        - generic [ref=e391]: ❌ HelpfulCharityHub.org — generic, vendor-coded
+        - generic [ref=e395]: "The pattern across all four: short, real, native, place-like, low cleverness."
+        - generic [ref=e399]: Extract that pattern. Apply it to the inputs above.
+        - generic [ref=e403]: "## Five generation lenses — produce candidates through EACH"
+        - generic [ref=e407]: Generate ~10–15 candidates per lens. ~50–75 raw candidates total before
+        - generic [ref=e411]: filtering. Do not let any one lens dominate.
+        - generic [ref=e415]: 1. LITERAL-WORD LENS
+        - generic [ref=e419]: Find the [LANGUAGE] noun that already means the thing the product does.
+        - generic [ref=e423]: "Example: `sundhed` for health. If the product is \"DPO compliance,\" start"
+        - generic [ref=e427]: "from `forvaltning`, `tilsyn`, `overblik`, `oversigt`."
+        - generic [ref=e431]: 2. PLACE-NAME LENS
+        - generic [ref=e435]: Name the product like a department, registry, archive, or institution
+        - generic [ref=e439]: "rather than a tool. Examples: `arkivet`, `registret`, `kontoret`,"
+        - generic [ref=e443]: "`the.studio`, `the.atlas`."
+        - generic [ref=e447]: 3. OLDER-WORD / CLASSICAL LENS
+        - generic [ref=e451]: Reach for older [LANGUAGE] vocabulary or Latin roots that carry gravity.
+        - generic [ref=e455]: "Danish: `hverv`, `virke`, `råd`. English: `forum`, `atlas`, `compass`,"
+        - generic [ref=e459]: "`praxis`, `concord`."
+        - generic [ref=e463]: 4. FUNCTION / VERB LENS
+        - generic [ref=e467]: "Name the action the product enables, not the product itself. `betal`,"
+        - generic [ref=e471]: "`melde`, `ship`, `route`, `compose`, `attest`."
+        - generic [ref=e475]: 5. ADJACENT-CONCEPT LENS
+        - generic [ref=e479]: Name what surrounds the thing, not the thing itself. For an employment
+        - generic [ref=e483]: "platform: not `jobs` but `arbejdsmarked`, `formidling`, `vejen`. This"
+        - generic [ref=e487]: is where the unexpected good ones come from — pay extra attention here.
+        - generic [ref=e491]: "## Hard anti-patterns — auto-reject pre-check"
+        - generic [ref=e495]: "Suffix patterns: *Flow, *Hub, *IQ, *Pilot, *Pro, *Plus, *OS, *ly, *ify,"
+        - generic [ref=e499]: "*X, *AI, *Cloud, *Engine, *Stack, *Forge, *Smith, *Works, *HQ"
+        - generic [ref=e503]: "Prefix patterns: Smart*, Easy*, Quick*, Better*, My*, Get*, Go*, Try*"
+        - generic [ref=e507]: "Mongrels: English + [LANGUAGE] compounds when LANGUAGE ≠ English"
+        - generic [ref=e511]: and AUDIENCE is native-language speakers
+        - generic [ref=e515]: "Filler nouns: `Platform`, `Solution`, `System`, `Tool`, `App` — if you"
+        - generic [ref=e519]: can remove the word and the name means the same, remove it
+        - generic [ref=e523]: "Length: > 14 chars unless it's a single real word"
+        - generic [ref=e527]: "Tech-coded: *AI, *ML, *Cloud, *Stack, *Engine if AUDIENCE is non-technical"
+        - generic [ref=e531]: "EXCEPTIONS: 3 wildcards allowed in the final output that intentionally break"
+        - generic [ref=e535]: the rules — but they must EARN it. A clever break, not a lazy one.
+        - generic [ref=e539]: "## Lateral-when-stuck protocol"
+        - generic [ref=e543]: When the obvious word is taken, you may NOT append a qualifier. You may NOT
+        - generic [ref=e547]: "add `data`, `app`, `now`, `online`, `pro`, or `get` to make it available."
+        - generic [ref=e551]: "Instead, route to:"
+        - generic [ref=e555]: "- Synonyms in [LANGUAGE]"
+        - generic [ref=e559]: "- Adjacent concepts (what surrounds the thing)"
+        - generic [ref=e563]: "- Older language for the same concept"
+        - generic [ref=e567]: "- The verb instead of the noun"
+        - generic [ref=e571]: "- The place where it happens"
+        - generic [ref=e575]: "- The role of the user"
+        - generic [ref=e579]: "- A neighboring TLD — if a great primary candidate is taken on PRIMARY_TLD"
+        - generic [ref=e583]: but available on a SECONDARY_TLD, surface as a trade-off, not a failure
+        - generic [ref=e587]: "## Audience-fit test (run on every survivor)"
+        - generic [ref=e591]: "Score each candidate on this question: would a [AUDIENCE] person reading"
+        - generic [ref=e595]: "this in their inbox glance at it and think:"
+        - generic [ref=e599]: (a) a credible institution / place / thing
+        - generic [ref=e603]: (b) an external vendor selling something
+        - generic [ref=e607]: (c) a hobby project
+        - generic [ref=e611]: Hard reject (b) and (c) — UNLESS the product genuinely IS a vendor or hobby
+        - generic [ref=e615]: project, in which case calibrate accordingly.
+        - generic [ref=e619]: "## Primary vs secondary TLD logic"
+        - generic [ref=e623]: PRIMARY_TLD is the gate. If a name is unavailable on PRIMARY_TLD, the name
+        - generic [ref=e627]: is dead, regardless of how many secondary TLDs are open.
+        - generic [ref=e631]: SECONDARY_TLDS are tie-breakers. A name available on PRIMARY plus three
+        - generic [ref=e635]: secondaries beats an equally-strong name available only on PRIMARY. Surface
+        - generic [ref=e639]: the full availability map for every finalist.
+        - generic [ref=e643]: Do NOT dilute the search by treating secondaries as substitutes. The primary
+        - generic [ref=e647]: must be available, period.
+        - generic [ref=e651]: "## Clearance checks per surviving candidate"
+        - generic [ref=e655]: 1. PRIMARY_TLD availability (gate)
+        - generic [ref=e659]: 2. Each SECONDARY_TLD availability (tie-breaker)
+        - generic [ref=e663]: "3. Trademark collisions: USPTO, EUIPO, and the national IP office matching"
+        - generic [ref=e667]: PRIMARY_TLD (DKPTO for .dk, etc.)
+        - generic [ref=e671]: "4. Brand / project collisions: Google search for the name + the product"
+        - generic [ref=e675]: category. Surface anything that already exists with the same name in an
+        - generic [ref=e679]: adjacent space.
+        - generic [ref=e683]: "5. Cross-language sanity: does the name mean something embarrassing,"
+        - generic [ref=e687]: offensive, or comedic in major European languages (DE, FR, NL, SV, NO)?
+        - generic [ref=e691]: Flag anything weird.
+        - generic [ref=e695]: "## Output format — exactly this structure"
+        - generic [ref=e699]: "### 5 strongest LITERAL-WORD picks"
+        - generic [ref=e703]: "For each:"
+        - generic [ref=e707]: "- name + full TLD availability map (✅/❌ per TLD)"
+        - generic [ref=e711]: "- why it works (one sentence)"
+        - generic [ref=e715]: "- any trademark / brand notes"
+        - generic [ref=e719]: "- estimated price across TLDs if known"
+        - generic [ref=e723]: "### 5 strongest PLACE-NAME picks"
+        - generic [ref=e727]: Same structure.
+        - generic [ref=e731]: "### 5 strongest FUNCTION / VERB picks"
+        - generic [ref=e735]: Same.
+        - generic [ref=e739]: "### 5 strongest ADJACENT-CONCEPT picks"
+        - generic [ref=e743]: Same. (This is often where the gold is.)
+        - generic [ref=e747]: "### 3 WILDCARDS"
+        - generic [ref=e751]: Names that broke the rules but earned it. Explain which rule each broke
+        - generic [ref=e755]: and why it's worth showing anyway.
+        - generic [ref=e759]: "### Comparison paragraph"
+        - generic [ref=e763]: "Exactly three sentences:"
+        - generic [ref=e767]: 1. "Pick from the [lens] list if you want [vibe X]."
+        - generic [ref=e771]: 2. "Pick from the [lens] list if you want [vibe Y]."
+        - generic [ref=e775]: 3. "Pick from the [lens] list if you want [vibe Z]."
+        - generic [ref=e779]: This is the deliverable — categorized trade-offs, not a single ranking.
+        - generic [ref=e783]: The user makes the final call between good options, not from scratch.
+        - generic [ref=e787]: "## Final rules"
+        - generic [ref=e791]: "- Generate in [LANGUAGE]. Do not include English candidates unless they are"
+        - generic [ref=e795]: loanwords that genuinely belong in [LANGUAGE] for [AUDIENCE].
+        - generic [ref=e799]: "- Do not invent fake words unless explicitly invited — calibrate to real"
+        - generic [ref=e803]: vocabulary unless the brand is "made-up coined word" by intent.
+        - generic [ref=e807]: "- If you have fewer than 5 strong candidates in a lens, say so honestly —"
+        - generic [ref=e811]: do not pad with weak names to fill the slot.
+        - generic [ref=e815]: "- Show your filtering. If a strong candidate failed availability or"
+        - generic [ref=e819]: trademark, surface it in a "considered but rejected" footnote so the
+        - generic [ref=e823]: user can see you actually tried the obvious words. depth=standard preset=balanced
+        - generic [ref=e827]: "# captured: 2026-05-20T17:46:13.213Z"
+        - generic [ref=e831]: "# format: structured-events-v1"
+        - generic [ref=e835]: "# ------------------------------------------------------------"
+        - generic [ref=e840]: "Using the `repo-hunter` skill because this is a live Repo Hunter run; I’m going to let the repo’s shared tools own the run setup, preflight, persistence, and DB writes rather than hand-rolling state."
+        - generic [ref=e845]: The repo root and skill contract are loaded. I’m checking GitHub auth and initializing the local SQLite state next; this part is cheap and doesn’t start any hunters yet.
+        - generic [ref=e846]:
+          - generic [ref=e847]: 19:45
+          - generic [ref=e850]: "GitHub auth is good and the DB init was a no-op aside from confirming WAL mode. `rg` is missing on this machine, so I’m falling back to standard shell readers for the shared tool interface."
+        - generic [ref=e851]:
+          - generic [ref=e852]: 19:45
+          - generic [ref=e855]: "This topic is a prompt/workflow hunt rather than a library or UI-pattern hunt, so I’m locking the run to the `skills` profile. That keeps the searches aimed at domain-naming and brand-clearance workflows instead of generic app/platform repos."
+        - generic [ref=e859]:
+          - text: Setup done
+          - generic [ref=e861]: verified
+        - generic [ref=e865]:
+          - text: Wave 1 started
+          - generic [ref=e867]: verified
+        - generic [ref=e872]: Preflight rejected all five generated searches before any scout was spawned. That means this run spent no hunter budget; the query plan was too narrow for GitHub’s code-search surface, so I’m closing the run cleanly with an empty manifest as instructed.
+        - generic [ref=e877]: "Run `2026-05-20-194430` complete. `0` kept, `0` borderline, `0` duplicates. No scouts were spawned because preflight found no viable GitHub searches for the generated assignments. This spent no hunter budget and wrote the empty run artifacts here: [manifest.json](/Users/christiankatzmann/Dev/Playground/repo-hunter/digest/runs/2026-05-20-194430/manifest.json) [preflight.json](/Users/christiankatzmann/Dev/Playground/repo-hunter/digest/runs/2026-05-20-194430/preflight.json) This is likely a query-tuning issue: the generated searches were too narrow for GitHub code search."
+        - generic [ref=e881]: finished·990K tokens
+        - generic [ref=e885]: exit · code 0

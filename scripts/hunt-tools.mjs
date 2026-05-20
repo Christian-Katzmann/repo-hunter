@@ -4,6 +4,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  search as searchTool,
+  canonicalizeUrl,
+  deriveSourceKey,
+} from './search-tool.mjs';
 
 const ROOT = process.env.REPO_HUNTER_ROOT
   ? path.resolve(process.env.REPO_HUNTER_ROOT)
@@ -26,23 +31,74 @@ const PROFILE_DEFS = {
     gem_def:
       'Gem shape: opinionated, expertise-carrying workflow with clear when-to-use / when-not-to-use judgment. Accept signals: anti-patterns, named principles, dense workflow instructions, forensic + implement pairings.',
     mode: 'code',
+    backend: 'github',
   },
   'buried-treasure': {
     gem_def:
       'Gem shape: old or stalled repo with a useful idea that was too costly to execute before, but could now be revived by an AI-assisted builder. Accept signals: ambitious README, real workflow pain, stale pushedAt, incomplete but valuable architecture.',
     mode: 'repo',
+    backend: 'github',
   },
   library: {
     gem_def:
       'Gem shape: reusable library or engine with a strong technical point of view. Accept signals: why/design/principles sections, explicit tradeoffs, opinionated defaults, clear comparison to alternatives.',
     mode: 'mixed',
+    backend: 'github',
   },
   pattern: {
     gem_def:
       'Gem shape: distinctive product, UI, UX, or implementation move embedded in real code. Accept signals: design decision notes, named tricks, production context, why-this-choice explanations.',
     mode: 'code',
+    backend: 'github',
+  },
+  // ─── Web-shaped profiles (Phase 1.1 decision 5) ──────────────────────
+  // These describe gems that live on the rendered web, not in source
+  // code. They pair with `compile-assignments-web` and the web scout
+  // template. Each profile carries `mode: 'web'` so callers can branch
+  // without a separate switch.
+  'gov-pattern': {
+    gem_def:
+      'Gem shape: a specific UI/UX/microcopy pattern from a credible public-sector website (a form field, a status badge, an error message, a multi-step flow) that meaningfully departs from SaaS-default conventions. Accept signals: rendered page with the pattern visible, exact microcopy quoted, named institution, accessibility framing, hex codes/dimensions where relevant.',
+    mode: 'web',
+    backend: 'web',
+  },
+  competitor: {
+    gem_def:
+      'Gem shape: a specific product, marketing, onboarding, or pricing move from a competitor page that reveals their stance — not the surface, the reasoning behind it. Accept signals: feature page with named choice, comparison table that excludes a category on purpose, blog post articulating a tradeoff, changelog entry showing trajectory.',
+    mode: 'web',
+    backend: 'web',
+  },
+  'domain-content': {
+    gem_def:
+      'Gem shape: substantive page from inside a target domain (vendor, regulator, knowledge base) that demonstrates a concrete practice, decision, or named process. Accept signals: page with worked examples, domain-specific terminology, dated text, links to authoritative source documents, not marketing chrome.',
+    mode: 'web',
+    backend: 'web',
+  },
+  'design-system-page': {
+    gem_def:
+      'Gem shape: a rendered design-system documentation page (NOT the source repo) that explains a component or pattern with rule + rationale + do/dont examples. Accept signals: live preview, accessibility rationale, transplantable rule, named state variants, real-world usage embedded in the doc.',
+    mode: 'web',
+    backend: 'web',
+  },
+  'regulatory-source': {
+    gem_def:
+      'Gem shape: an official regulatory, legal, or policy page that defines a requirement, classification, threshold, or compliance baseline. Accept signals: government/standards-body domain, dated text, structured articles or paragraphs, normative language, citations to underlying law.',
+    mode: 'web',
+    backend: 'web',
   },
 };
+
+const WEB_PROFILES = new Set(
+  Object.entries(PROFILE_DEFS)
+    .filter(([, def]) => def.backend === 'web')
+    .map(([name]) => name),
+);
+
+const GITHUB_PROFILES = new Set(
+  Object.entries(PROFILE_DEFS)
+    .filter(([, def]) => def.backend === 'github')
+    .map(([name]) => name),
+);
 
 const DEFAULT_SKILLS_ASSIGNMENTS = [
   {
@@ -104,6 +160,7 @@ async function main() {
       status: 'ok',
       commands: [
         'compile-assignments',
+        'compile-assignments-web',
         'memory-packet',
         'preflight-assignments',
         'record-run-start',
@@ -119,6 +176,7 @@ async function main() {
   const input = await readInput(process.argv.slice(3));
   const handlers = {
     'compile-assignments': compileAssignments,
+    'compile-assignments-web': compileAssignmentsWeb,
     'memory-packet': memoryPacket,
     'preflight-assignments': preflightAssignments,
     'record-run-start': recordRunStart,
@@ -139,13 +197,20 @@ function jsonOut(value) {
 
 async function readInput(args) {
   const input = {};
+  const unexpected = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--input') {
-      return JSON.parse(args[++i] || '{}');
+      const value = args[++i];
+      if (value == null) throw new Error('--input requires a JSON value');
+      if (i < args.length - 1) throw new Error(`unexpected argument after --input: ${formatArg(args[i + 1])}`);
+      return JSON.parse(value || '{}');
     }
     if (arg === '--input-file') {
-      return JSON.parse(await fs.readFile(args[++i], 'utf8'));
+      const value = args[++i];
+      if (value == null) throw new Error('--input-file requires a path');
+      if (i < args.length - 1) throw new Error(`unexpected argument after --input-file: ${formatArg(args[i + 1])}`);
+      return JSON.parse(await fs.readFile(value, 'utf8'));
     }
     if (arg.startsWith('--')) {
       const rawKey = arg.slice(2);
@@ -161,13 +226,22 @@ async function readInput(args) {
       }
       input[key] = value;
       input[snakeKey] = value;
+    } else {
+      unexpected.push(arg);
     }
+  }
+  if (unexpected.length) {
+    throw new Error(`unexpected positional argument(s): ${unexpected.map(formatArg).join(', ')}`);
   }
   if (!Object.keys(input).length && !process.stdin.isTTY) {
     const raw = await readStdin();
     if (raw.trim()) return JSON.parse(raw);
   }
   return input;
+}
+
+function formatArg(value) {
+  return JSON.stringify(String(value).slice(0, 80));
 }
 
 function readStdin() {
@@ -232,6 +306,17 @@ function dbExec(sql) {
 
 async function compileAssignments(input) {
   const runId = requireRunId(input);
+  // Idempotency / launcher-precompile guard. If assignments.json already
+  // exists with a `search_backend` field, treat the launcher as authoritative
+  // and return the existing file unchanged. This prevents an orchestrator
+  // that ignored REPO_HUNTER_ASSIGNMENTS_PRECOMPILED from clobbering a
+  // pre-compiled web/hybrid plan with GitHub queries.
+  const existingPath = path.join(runDir(runId), 'assignments.json');
+  const existing = await readJsonFile(existingPath, null);
+  if (existing && existing.search_backend && existing.search_backend !== 'github') {
+    process.stderr.write(`compile-assignments: refusing to overwrite pre-compiled ${existing.search_backend} assignments\n`);
+    return existing;
+  }
   const topic = cleanTopic(input.topic || 'skills-hunt');
   const parsed = parseProfileOverride(topic);
   const normalizedTopic = parsed.topic || 'skills-hunt';
@@ -270,18 +355,19 @@ function cleanTopic(topic) {
   return text;
 }
 
-function parseProfileOverride(topic) {
+function parseProfileOverride(topic, allowed = GITHUB_PROFILES) {
   const match = /^PROFILE=([a-z,-]+):\s*([\s\S]*)$/i.exec(topic);
   if (!match) return { topic, profiles: null };
   const profiles = match[1]
     .split(',')
     .map((p) => p.trim().toLowerCase())
-    .filter((p) => PROFILE_DEFS[p])
+    .filter((p) => PROFILE_DEFS[p] && allowed.has(p))
     .slice(0, 2);
   if (profiles.includes('pattern') && profiles.includes('buried-treasure')) {
     return { topic: match[2].trim(), profiles: ['pattern'] };
   }
-  return { topic: match[2].trim(), profiles: profiles.length ? profiles : ['skills'] };
+  const fallback = allowed.has('skills') ? ['skills'] : ['domain-content'];
+  return { topic: match[2].trim(), profiles: profiles.length ? profiles : fallback };
 }
 
 function classifyProfiles(topic) {
@@ -290,7 +376,7 @@ function classifyProfiles(topic) {
   if (/\b(old|abandoned|forgotten|stale|dormant|unmaintained|revive|resurrect|buried)\b/.test(t)) {
     profiles.push('buried-treasure');
   }
-  if (/\b(library|libraries|framework|engine|sdk|runtime|package|toolkit)\b/.test(t)) {
+  if (/\b(library|libraries|framework|engine|sdk|runtime|package|tool|tools|tooling|toolkit|scanner|scanners|dashboard|platform)\b/.test(t)) {
     profiles.push('library');
   }
   if (/\b(ui|ux|interaction|animation|layout|pattern|component|design)\b/.test(t)) {
@@ -319,20 +405,31 @@ function summarizeTopic(topic) {
     .slice(0, 260);
 }
 
+function searchableTopicText(topic) {
+  return String(topic || '')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\b(?:we|i)\s+(?:are\s+)?(?:am\s+)?(?:building|making|creating|working on)\s+[^,.;:\n]+[,.;:]\s*/ig, ' ')
+    .replace(/\b(?:we're|i'm)\s+(?:building|making|creating|working on)\s+[^,.;:\n]+[,.;:]\s*/ig, ' ');
+}
+
 function keywords(topic) {
   const stop = new Set([
-    'about', 'across', 'after', 'agent', 'agents', 'also', 'and', 'any', 'are',
-    'around', 'because', 'being', 'code', 'could', 'docs', 'does', 'find',
-    'for', 'from', 'github', 'have', 'into', 'looking', 'not', 'repo', 'repos',
-    'repositories', 'search', 'should', 'that', 'the', 'their', 'them', 'these',
-    'this', 'tool', 'tools', 'use', 'user', 'when', 'where', 'with', 'work',
+    'about', 'across', 'after', 'agent', 'agents', 'also', 'and', 'any', 'app',
+    'application', 'are', 'around', 'because', 'being', 'build', 'building',
+    'built', 'code', 'could', 'dashboard', 'docs', 'does', 'find', 'first',
+    'for', 'from', 'github', 'have', 'into', 'local', 'local-first', 'looking',
+    'making', 'modern', 'not', 'open', 'open-source', 'our', 'platform',
+    'product', 'project', 'repo', 'repos', 'repositories', 'run', 'running',
+    'runs', 'search', 'should', 'source', 'that', 'the', 'their', 'them',
+    'these', 'this', 'tool', 'tools', 'use', 'user', 'when', 'where', 'with',
+    'work',
   ]);
   const seen = new Set();
-  return String(topic)
+  const shortTerms = new Set(['ai', 'ci', 'cd']);
+  return searchableTopicText(topic)
     .toLowerCase()
-    .replace(/https?:\/\/\S+/g, ' ')
     .split(/[^\p{L}\p{N}_-]+/u)
-    .filter((token) => token.length >= 3 && !stop.has(token))
+    .filter((token) => (token.length >= 3 || shortTerms.has(token)) && !stop.has(token))
     .filter((token) => {
       if (seen.has(token)) return false;
       seen.add(token);
@@ -341,51 +438,90 @@ function keywords(topic) {
     .slice(0, 8);
 }
 
+function topicSearchSeeds(topic) {
+  const text = searchableTopicText(topic).toLowerCase();
+  const seeds = [];
+  const add = (seed) => {
+    const normalized = seed.trim().replace(/\s+/g, ' ');
+    if (normalized && !seeds.includes(normalized)) seeds.push(normalized);
+  };
+
+  if (/\b(?:security|vulnerabilit|scanner|scanners|sbom|sarif|slsa|supply chain|secret|secrets|prompt injection|codeql)\b/.test(text)) {
+    add('sbom vulnerability');
+    add('sarif scanner');
+    add('slsa provenance');
+    add('ci cd security');
+    if (/\b(?:ai|llm|prompt|agent)\b/.test(text)) add('prompt injection');
+    add('secret scanning');
+    add('codeql security');
+    add('dependency audit');
+  }
+
+  const base = keywords(topic);
+  for (let i = 0; i < base.length - 1; i += 1) {
+    add(`${base[i]} ${base[i + 1]}`);
+  }
+  if (base.length >= 3) add(base.slice(0, 3).join(' '));
+  base.forEach(add);
+
+  return seeds.slice(0, 8);
+}
+
+function seedAt(seeds, index, fallback) {
+  return seeds[index] || seeds[index % Math.max(seeds.length, 1)] || fallback;
+}
+
+function repoQuery(seed, modifier) {
+  if (/\bprompt injection\b/i.test(seed)) return `${seed} framework`;
+  return seed.includes(' ') ? seed : `${seed} ${modifier}`;
+}
+
 function buildAssignmentsForTopic(topic, profiles) {
   const base = keywords(topic);
-  const seed = base.slice(0, 3).join(' ') || summarizeTopic(topic).split(/\s+/).slice(0, 3).join(' ');
+  const seeds = topicSearchSeeds(topic);
+  const fallbackSeed = base.slice(0, 3).join(' ') || summarizeTopic(topic).split(/\s+/).slice(0, 3).join(' ');
   const primary = profiles[0] || 'skills';
   const has = (profile) => profiles.includes(profile);
   let shapes;
   if (has('library') && has('buried-treasure')) {
     shapes = [
-      ['code', `${seed} "design principles"`, 'library', 'T1', 'en', 'stance'],
-      ['code', `${seed} "why we built"`, 'library', 'T1', 'en', 'why'],
-      ['code', `${seed} "when not to use"`, 'library', 'T4', 'en', 'tradeoff'],
-      ['repo', `${base.slice(0, 2).join(' ')} framework`, 'buried-treasure', 'T3', 'en', 'stale'],
-      ['repo', `${base.slice(0, 2).join(' ')} automation`, 'buried-treasure', 'T2', 'zh', 'stale'],
+      ['code', seedAt(seeds, 0, fallbackSeed), 'library', 'T1', 'en', 'stance'],
+      ['code', seedAt(seeds, 1, fallbackSeed), 'library', 'T1', 'en', 'why'],
+      ['code', seedAt(seeds, 2, fallbackSeed), 'library', 'T4', 'en', 'tradeoff'],
+      ['repo', `${seedAt(seeds, 3, fallbackSeed)} framework`, 'buried-treasure', 'T3', 'en', 'stale'],
+      ['repo', `${seedAt(seeds, 4, fallbackSeed)} automation`, 'buried-treasure', 'T2', 'zh', 'stale'],
     ];
   } else if (has('library')) {
     shapes = [
-      ['code', `${seed} "design principles"`, 'library', 'T1', 'en', 'stance'],
-      ['code', `${seed} "why we built"`, 'library', 'T1', 'en', 'why'],
-      ['code', `${seed} "when not to use"`, 'library', 'T4', 'en', 'tradeoff'],
-      ['repo', `${base.slice(0, 2).join(' ')} library`, 'library', 'T3', 'en', 'active'],
-      ['repo', `${base.slice(0, 2).join(' ')} framework`, 'library', 'T2', 'ja', 'active'],
+      ['code', seedAt(seeds, 0, fallbackSeed), 'library', 'T1', 'en', 'stance'],
+      ['code', seedAt(seeds, 1, fallbackSeed), 'library', 'T1', 'en', 'why'],
+      ['code', seedAt(seeds, 2, fallbackSeed), 'library', 'T4', 'en', 'tradeoff'],
+      ['repo', repoQuery(seedAt(seeds, 3, fallbackSeed), 'library'), 'library', 'T3', 'en', 'active'],
+      ['repo', repoQuery(seedAt(seeds, 4, fallbackSeed), 'framework'), 'library', 'T2', 'ja', 'active'],
     ];
   } else if (has('buried-treasure')) {
     shapes = [
-      ['repo', `${base.slice(0, 2).join(' ')} automation`, 'buried-treasure', 'T3', 'en', 'stale'],
-      ['repo', `${base.slice(0, 2).join(' ')} framework`, 'buried-treasure', 'T3', 'en', 'stale'],
-      ['repo', `${base.slice(0, 2).join(' ')} repair`, 'buried-treasure', 'T3', 'en', 'stale'],
-      ['repo', `${base.slice(0, 2).join(' ')} workflow`, 'buried-treasure', 'T4', 'en', 'stale'],
-      ['repo', `${base.slice(0, 2).join(' ')} platform`, 'buried-treasure', 'T2', 'zh', 'stale'],
+      ['repo', `${seedAt(seeds, 0, fallbackSeed)} automation`, 'buried-treasure', 'T3', 'en', 'stale'],
+      ['repo', `${seedAt(seeds, 1, fallbackSeed)} framework`, 'buried-treasure', 'T3', 'en', 'stale'],
+      ['repo', `${seedAt(seeds, 2, fallbackSeed)} repair`, 'buried-treasure', 'T3', 'en', 'stale'],
+      ['repo', `${seedAt(seeds, 3, fallbackSeed)} workflow`, 'buried-treasure', 'T4', 'en', 'stale'],
+      ['repo', `${seedAt(seeds, 4, fallbackSeed)} platform`, 'buried-treasure', 'T2', 'zh', 'stale'],
     ];
   } else if (has('pattern')) {
     shapes = [
-      ['code', `${seed} "design decision"`, 'pattern', 'T1', 'en', 'decision'],
-      ['code', `${seed} "why we chose"`, 'pattern', 'T1', 'en', 'why'],
-      ['code', `${seed} "the trick is"`, 'pattern', 'T3', 'en', 'implementation'],
-      ['code', `${base.slice(0, 2).join(' ')} 設計`, 'pattern', 'T2', 'zh', 'any'],
-      ['code', `${base.slice(0, 2).join(' ')} 使う`, 'pattern', 'T2', 'ja', 'any'],
+      ['code', `${seedAt(seeds, 0, fallbackSeed)} "design decision"`, 'pattern', 'T1', 'en', 'decision'],
+      ['code', `${seedAt(seeds, 1, fallbackSeed)} "why we chose"`, 'pattern', 'T1', 'en', 'why'],
+      ['code', `${seedAt(seeds, 2, fallbackSeed)} "the trick is"`, 'pattern', 'T3', 'en', 'implementation'],
+      ['code', `${seedAt(seeds, 3, fallbackSeed)} 設計`, 'pattern', 'T2', 'zh', 'any'],
+      ['code', `${seedAt(seeds, 4, fallbackSeed)} 使う`, 'pattern', 'T2', 'ja', 'any'],
     ];
   } else {
     shapes = [
-      ['code', `${seed} "when not to use"`, primary, 'T1', 'en', 'thinking'],
-      ['code', `${seed} "anti-pattern"`, primary, 'T4', 'en', 'thinking'],
-      ['code', `${seed} "principles"`, primary, 'T3', 'en', 'meta'],
-      ['code', `${base.slice(0, 2).join(' ')} 適用場景`, primary, 'T2', 'zh', 'any'],
-      ['code', `${base.slice(0, 2).join(' ')} 使う`, primary, 'T2', 'ja', 'any'],
+      ['code', `${seedAt(seeds, 0, fallbackSeed)} "when not to use"`, primary, 'T1', 'en', 'thinking'],
+      ['code', `${seedAt(seeds, 1, fallbackSeed)} "anti-pattern"`, primary, 'T4', 'en', 'thinking'],
+      ['code', `${seedAt(seeds, 2, fallbackSeed)} "principles"`, primary, 'T3', 'en', 'meta'],
+      ['code', `${seedAt(seeds, 3, fallbackSeed)} 適用場景`, primary, 'T2', 'zh', 'any'],
+      ['code', `${seedAt(seeds, 4, fallbackSeed)} 使う`, primary, 'T2', 'ja', 'any'],
     ];
   }
   return shapes.map(([search_kind, query, profile, tier, language, flavor], index) => ({
@@ -402,6 +538,247 @@ function buildAssignmentsForTopic(topic, profiles) {
 
 function profileGemDef(profile) {
   return PROFILE_DEFS[profile]?.gem_def || PROFILE_DEFS.skills.gem_def;
+}
+
+// ─── compile-assignments-web (Phase 3.2 / Decision 5: fork cleanly) ────
+//
+// Web hunts have natural-language phrase queries (often with `site:`
+// restrictors), a different profile catalog (gov-pattern, competitor,
+// domain-content, design-system-page, regulatory-source), and parallel
+// dispatch (WebSearch has no per-minute rate cap at our scale).
+//
+// This lives as a sibling of `compileAssignments` rather than a flag on
+// it because the two diverge meaningfully in query shape, profile
+// catalog, and preflight strategy. See docs/v2-decisions/web-backend.md
+// Decision 5 for the rationale.
+async function compileAssignmentsWeb(input) {
+  const runId = requireRunId(input);
+  const topic = cleanTopic(input.topic || 'web-hunt');
+  const parsed = parseProfileOverride(topic, WEB_PROFILES);
+  const normalizedTopic = parsed.topic || topic;
+  const profiles = parsed.profiles?.length
+    ? parsed.profiles
+    : classifyWebProfiles(normalizedTopic);
+  const topicSummary = summarizeTopic(normalizedTopic);
+  const capture = (input.capture || 'text').toLowerCase() === 'screenshot'
+    ? 'screenshot'
+    : 'text';
+  const assignments = buildWebAssignmentsForTopic(normalizedTopic, profiles);
+  const enriched = assignments.slice(0, 5).map((assignment, index) => ({
+    scout_id: assignment.scout_id || `wave1-${index + 1}`,
+    profile_gem_def: profileGemDef(assignment.profile || profiles[0]),
+    capture,
+    ...assignment,
+  }));
+  const output = {
+    status: 'ok',
+    run_id: runId,
+    topic: normalizedTopic,
+    topic_summary: topicSummary,
+    depth: input.depth || 'standard',
+    preset: input.preset || 'balanced',
+    backend: input.backend || 'claude',
+    search_backend: 'web',
+    capture,
+    profiles_used: profiles,
+    assignments: enriched,
+    warnings: [],
+  };
+  if (profiles.length > 2) output.warnings.push('profile list capped to two profiles');
+  await writeJsonFile(path.join(runDir(runId), 'assignments.json'), output);
+  return output;
+}
+
+function classifyWebProfiles(topic) {
+  const t = topic.toLowerCase();
+  const picked = [];
+  const has = (re) => re.test(t);
+  if (has(/\b(gov|government|public[- ]sector|borger|virk|sundhed|skat|nemlog|mitid|digst|retsinformation|gov\.uk|18f|estonia\.ee|gov\.au|nldesignsystem|digital\.gov)\b/)) {
+    picked.push('gov-pattern');
+  }
+  if (has(/\b(design system|designsystem|component library|pattern library|style guide|gov\.uk design|uswds)\b/)) {
+    picked.push('design-system-page');
+  }
+  if (has(/\b(competitor|competing|alternative|vs\.|versus|teardown|reverse[- ]engineer|landing page|pricing page|positioning|launch)\b/)) {
+    picked.push('competitor');
+  }
+  if (has(/\b(regulation|regulatory|law|legal|compliance|gdpr|nis2|ai act|directive|standard|iso\s?\d{4,5}|article \d+|paragraph)\b/)) {
+    picked.push('regulatory-source');
+  }
+  // Always include domain-content as a generic fallback when nothing else fired.
+  if (!picked.length) picked.push('domain-content');
+  // Cap at 2 to keep query allocation tractable.
+  return picked.slice(0, 2);
+}
+
+// Pull domains the user explicitly named in the topic (borger.dk,
+// virk.dk, gov.uk, …). These become `site:` restrictors. Cap at 8 so a
+// brief that lists 20 ministry sites doesn't crowd out broader queries.
+function extractTopicDomains(topic) {
+  const counts = new Map();
+  const firstSeenAt = new Map();
+  // Unicode-letter-aware so Danish-special chars (æ ø å) and other
+  // Latin-1 letters survive the boundary. Lookbehind/lookahead replace
+  // `\b` because `\b` is ASCII-only and would split "beskæftigelse.dk"
+  // at the ø.
+  const re = /(?<![\p{L}0-9-])((?:[\p{L}0-9](?:[\p{L}0-9-]*[\p{L}0-9])?\.)+(?:dk|com|org|net|eu|uk|gov(?:\.[a-z]{2})?|edu|io|ai|nl|de|fr|se|no|fi|ee|au|us))(?![\p{L}0-9-])/giu;
+  let match;
+  while ((match = re.exec(topic)) !== null) {
+    const d = match[1].toLowerCase();
+    if (d.startsWith('e.g') || d.endsWith('.md') || d.endsWith('.json')) continue;
+    counts.set(d, (counts.get(d) || 0) + 1);
+    if (!firstSeenAt.has(d)) firstSeenAt.set(d, match.index);
+  }
+  // Rank by occurrence frequency (a domain mentioned in a list of
+  // primary properties beats a one-off product reference), tiebreak
+  // by first-seen position. This avoids the "the deliverable lives
+  // at foo.com" mention crowding out the real scrape targets.
+  return [...counts.entries()]
+    .sort((a, b) => (b[1] - a[1]) || (firstSeenAt.get(a[0]) - firstSeenAt.get(b[0])))
+    .slice(0, 8)
+    .map(([d]) => d);
+}
+
+// Aspect words for web hunts — what slice of a site we're asking about.
+// These bias query generation away from the SaaS-defaults the GitHub
+// builder would produce and toward concrete pattern hunts.
+function extractWebAspects(topic) {
+  const aspects = [
+    ['form', /\b(form|input|field|blanket|skema|formul)/i],
+    ['error', /\b(error|fejl|warning|invalid|validation)/i],
+    ['status', /\b(status|state|progress|under behandling|modtaget|afgjort)/i],
+    ['color', /\b(color|colour|palette|hex|farve|brand)/i],
+    ['typography', /\b(typograph|font|type scale|line height|leading)/i],
+    ['microcopy', /\b(microcopy|micro[- ]copy|copy|wording|label|hint)/i],
+    ['trust', /\b(trust|credibility|authentic|legitimate|institution)/i],
+    ['onboarding', /\b(onboarding|signup|sign[- ]up|welcome|first run)/i],
+    ['pricing', /\b(pricing|plan|tier|paywall|subscription)/i],
+    ['accessibility', /\b(accessibility|a11y|aria|wcag)/i],
+    ['empty-state', /\b(empty state|no data|nothing here)/i],
+    ['multi-step', /\b(multi[- ]step|wizard|stepper|flow|indberet)/i],
+  ];
+  const hits = aspects.filter(([, re]) => re.test(topic)).map(([name]) => name);
+  if (hits.length) return hits.slice(0, 6);
+  // Fall back to generic content axes if nothing matched.
+  return ['pattern', 'principle', 'example'];
+}
+
+function detectWebLanguages(topic, domains) {
+  const langs = new Set(['en']);
+  const t = topic.toLowerCase();
+  if (domains.some((d) => d.endsWith('.dk')) || /\b(danish|dansk|danmark|borger|virk|sundhed|digst|mitid)\b/.test(t)) langs.add('da');
+  if (domains.some((d) => d.endsWith('.de')) || /\b(german|deutsch)\b/.test(t)) langs.add('de');
+  if (domains.some((d) => d.endsWith('.nl')) || /\b(dutch|nederland)\b/.test(t)) langs.add('nl');
+  if (domains.some((d) => d.endsWith('.no')) || /\b(norwegian|norsk)\b/.test(t)) langs.add('no');
+  if (domains.some((d) => d.endsWith('.se')) || /\b(swedish|svensk)\b/.test(t)) langs.add('sv');
+  if (domains.some((d) => d.endsWith('.ee')) || /\b(estonian)\b/.test(t)) langs.add('et');
+  return [...langs];
+}
+
+function buildWebAssignmentsForTopic(topic, profiles) {
+  const domains = extractTopicDomains(topic);
+  const aspects = extractWebAspects(topic);
+  const languages = detectWebLanguages(topic, domains);
+  const primary = profiles[0] || 'domain-content';
+  const base = keywords(topic).slice(0, 4);
+  const fallbackPhrase = base.length
+    ? base.slice(0, 3).join(' ')
+    : summarizeTopic(topic).split(/\s+/).slice(0, 4).join(' ');
+
+  // Helper: pair a site-restricted query with the next aspect in line.
+  const restrictedQuery = (domain, aspect) => {
+    const aspectWord = aspect && aspect !== 'pattern' ? aspect : 'pattern';
+    return `site:${domain} ${aspectWord}`.trim();
+  };
+  const broadQuery = (profile, aspectIdx) => {
+    const aspect = aspects[aspectIdx % aspects.length] || 'pattern';
+    if (profile === 'design-system-page') return `${fallbackPhrase} design system ${aspect}`;
+    if (profile === 'regulatory-source') return `${fallbackPhrase} regulation official ${aspect}`;
+    if (profile === 'competitor') return `${fallbackPhrase} ${aspect} comparison`;
+    if (profile === 'gov-pattern') return `government website ${aspect} pattern ${fallbackPhrase}`;
+    return `${fallbackPhrase} ${aspect}`;
+  };
+
+  const slots = [];
+  // 1) Up to 3 site-restricted queries when the user named domains.
+  domains.slice(0, 3).forEach((domain, idx) => {
+    const tldLang = domain.endsWith('.dk') ? 'da'
+      : domain.endsWith('.de') ? 'de'
+      : domain.endsWith('.nl') ? 'nl'
+      : domain.endsWith('.no') ? 'no'
+      : domain.endsWith('.se') ? 'sv'
+      : 'en';
+    slots.push({
+      search_kind: 'web',
+      query: restrictedQuery(domain, aspects[idx]),
+      profile: pickProfile(profiles, 'gov-pattern', primary),
+      tier: 'T1',
+      language: tldLang,
+      flavor: aspects[idx] || 'pattern',
+      site: domain,
+    });
+  });
+
+  // 2) Pad up to 5 with broader queries cycling through profiles and
+  //    aspects. Always reserve at least one slot for a non-primary
+  //    profile when two profiles are active.
+  let aspectCursor = domains.length;
+  const cycle = profiles.length === 1
+    ? [profiles[0], profiles[0]]
+    : [profiles[1], profiles[0]];
+  while (slots.length < 5) {
+    const profile = cycle[(slots.length - domains.length) % cycle.length] || primary;
+    slots.push({
+      search_kind: 'web',
+      query: broadQuery(profile, aspectCursor),
+      profile,
+      tier: slots.length < 3 ? 'T2' : 'T3',
+      language: 'en',
+      flavor: aspects[aspectCursor % aspects.length] || 'pattern',
+    });
+    aspectCursor += 1;
+  }
+
+  // 3) Promote one foreign-language slot when a non-English language is
+  //    in play. Replace the lowest-priority slot rather than appending.
+  const foreignLang = languages.find((l) => l !== 'en');
+  if (foreignLang && !slots.some((s) => s.language === foreignLang && !s.site)) {
+    const swapIndex = slots.length - 1;
+    const aspect = aspects[swapIndex % aspects.length] || 'pattern';
+    slots[swapIndex] = {
+      search_kind: 'web',
+      query: foreignPhrase(foreignLang, aspect, fallbackPhrase),
+      profile: pickProfile(profiles, 'regulatory-source', primary),
+      tier: 'T2',
+      language: foreignLang,
+      flavor: aspect,
+    };
+  }
+
+  return slots.slice(0, 5).map((slot, index) => ({
+    scout_id: `wave1-${index + 1}`,
+    ...slot,
+    query: String(slot.query).trim().replace(/\s+/g, ' '),
+  }));
+}
+
+function pickProfile(profiles, preferred, fallback) {
+  if (profiles.includes(preferred)) return preferred;
+  return fallback || profiles[0];
+}
+
+function foreignPhrase(lang, aspect, fallbackPhrase) {
+  const aspectByLang = {
+    da: { form: 'blanket', error: 'fejl', status: 'status', pattern: 'mønster', principle: 'designprincipper', microcopy: 'mikrotekst' },
+    de: { form: 'Formular', error: 'Fehler', status: 'Status', pattern: 'Muster', principle: 'Gestaltungsprinzip' },
+    nl: { form: 'formulier', error: 'fout', status: 'status', pattern: 'patroon', principle: 'ontwerpprincipe' },
+    no: { form: 'skjema', error: 'feil', status: 'status', pattern: 'mønster' },
+    sv: { form: 'formulär', error: 'fel', status: 'status', pattern: 'mönster' },
+    et: { form: 'vorm', error: 'viga', status: 'olek', pattern: 'muster' },
+  };
+  const map = aspectByLang[lang] || {};
+  const native = map[aspect] || map.pattern || aspect;
+  return `${native} ${fallbackPhrase}`.trim();
 }
 
 async function memoryPacket(input) {
@@ -514,76 +891,75 @@ async function preflightOne(assignment, input) {
       notes: ['offline/dry_run preflight skipped'],
     };
   }
-  const result = assignment.search_kind === 'repo'
-    ? inspectRepoQuery(assignment)
-    : inspectCodeQuery(assignment);
+  let result;
+  if (assignment.search_kind === 'web') {
+    result = await inspectWebQuery(assignment, input);
+  } else if (assignment.search_kind === 'repo') {
+    result = await inspectRepoQuery(assignment);
+  } else {
+    result = await inspectCodeQuery(assignment);
+  }
   return { assignment, ...result };
 }
 
 function repairAssignment(assignment) {
   const words = keywords(assignment.query).slice(0, 2).join(' ');
   if (!words) return null;
+  if (assignment.search_kind === 'web') {
+    // Web repair: drop the site: restrictor and search broadly. If
+    // there's no restrictor, append the profile's anchor word.
+    const stripped = assignment.query.replace(/site:\S+\s*/gi, '').trim();
+    const anchor = assignment.profile === 'regulatory-source' ? 'official'
+      : assignment.profile === 'design-system-page' ? 'design system'
+      : assignment.profile === 'gov-pattern' ? 'government'
+      : 'pattern';
+    const repaired = stripped ? `${stripped} ${anchor}` : `${words} ${anchor}`;
+    return { ...assignment, query: repaired.trim(), site: null, repaired: true };
+  }
   if (assignment.search_kind === 'repo') {
     return { ...assignment, query: `${words} repair`, repaired: true };
   }
   return { ...assignment, query: `${words} "why"`, repaired: true };
 }
 
-function inspectRepoQuery(assignment) {
-  const args = [
-    'search',
-    'repos',
-    assignment.query,
-    '--stars',
-    '>=25',
-    '--include-forks=false',
-    '--match',
-    'name,description,readme',
-    '--sort',
-    'stars',
-    '--order',
-    'desc',
-    '--json',
-    'fullName,description,stargazersCount,createdAt,updatedAt,pushedAt,isArchived,language,url',
-    '--limit',
-    '10',
-  ];
-  if (assignment.stale || assignment.profile === 'buried-treasure') {
-    args.splice(3, 0, '--updated', '<2021-01-01');
-  }
-  const hits = ghJson(args);
+async function inspectRepoQuery(assignment) {
+  const hits = await searchTool(assignment.query, {
+    backend: 'github',
+    search_kind: 'repo',
+    limit: 10,
+    stale: Boolean(assignment.stale || assignment.profile === 'buried-treasure'),
+  });
   const rows = hits.map((hit, index) => {
-    const readme = index < 5 ? fetchReadme(hit.fullName) : '';
-    const label = `${hit.fullName}\n${hit.description || ''}`;
+    const fullName = hit.repo || '';
+    const description = hit.evidence?.description || '';
+    const readme = index < 5 ? fetchReadme(fullName) : '';
+    const label = `${fullName}\n${description}`;
     const assessment = assess(`${label}\n${readme}`, label, assignment.query);
     return {
       status: assessment.plausible ? 'PLAUSIBLE' : 'NOISE',
-      name: hit.fullName,
+      name: fullName,
       url: hit.url,
-      description: brief(hit.description),
+      description: brief(description),
       reasons: assessment.reasons,
     };
   });
   return summarizePreflight(rows);
 }
 
-function inspectCodeQuery(assignment) {
-  const hits = ghJson([
-    'search',
-    'code',
-    assignment.query,
-    '--json',
-    'repository,path,textMatches',
-    '--limit',
-    '10',
-  ]);
+async function inspectCodeQuery(assignment) {
+  const hits = await searchTool(assignment.query, {
+    backend: 'github',
+    search_kind: 'code',
+    limit: 10,
+  });
   const rows = hits.map((hit) => {
-    const repo = hit.repository?.fullName || hit.repository?.nameWithOwner || hit.repository?.name || 'unknown/repo';
-    const fragments = (hit.textMatches || [])
-      .map((match) => match.fragment || '')
-      .filter(Boolean)
-      .join('\n');
-    const assessment = assess(`${repo}\n${hit.path || ''}\n${fragments}`, `${repo}\n${hit.path || ''}`, assignment.query);
+    const repo = hit.repo || 'unknown/repo';
+    const fragments = (hit.evidence?.text_matches || []).join('\n');
+    const assessment = assess(
+      `${repo}\n${hit.path || ''}\n${fragments}`,
+      `${repo}\n${hit.path || ''}`,
+      assignment.query,
+    );
     return {
       status: assessment.plausible ? 'PLAUSIBLE' : 'NOISE',
       name: `${repo}:${hit.path || ''}`,
@@ -604,17 +980,101 @@ function summarizePreflight(rows) {
   };
 }
 
-function ghJson(args) {
-  const result = spawnSync('gh', args, {
-    encoding: 'utf8',
-    timeout: 60_000,
-    maxBuffer: 10 * 1024 * 1024,
+async function inspectWebQuery(assignment, input = {}) {
+  const hits = await searchTool(assignment.query, {
+    backend: 'web',
+    limit: 10,
+    fetch_pages: false,
+    timeoutMs: Number(input.web_preflight_timeout_ms ?? 180_000),
+    mockResults: assignment.mock_results || input.mock_web_results,
   });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(result.stderr.trim() || `gh ${args.join(' ')} failed`);
+  const site = assignment.site
+    ? String(assignment.site).toLowerCase()
+    : null;
+  const rows = hits.map((hit) => {
+    const url = String(hit.url || '').toLowerCase();
+    const excerpt = hit.evidence?.excerpt || '';
+    const text = `${hit.title || ''}\n${url}\n${excerpt}`;
+    const assessment = assessWebHit({
+      text,
+      url,
+      excerpt,
+      title: hit.title || '',
+      query: assignment.query,
+      site,
+      profile: assignment.profile,
+    });
+    return {
+      status: assessment.plausible ? 'PLAUSIBLE' : 'NOISE',
+      name: hit.title || hit.url || '(no title)',
+      url: hit.url || null,
+      description: brief(excerpt),
+      reasons: assessment.reasons,
+    };
+  });
+  return summarizePreflight(rows);
+}
+
+function assessWebHit({ text, url, excerpt, title, query, site, profile }) {
+  const lower = text.toLowerCase();
+  const reasons = [];
+  // 1) Hard rejects — obvious web junk we don't want to dispatch a
+  //    scout against.
+  const junkPatterns = [
+    [/\b(404|not found|page not found|server error)\b/i, 'broken page'],
+    [/\b(login required|sign in to view|members only)\b/i, 'gated content'],
+    [/\b(pinterest|instagram|tiktok|facebook reels)\b/i, 'social media thumbnail'],
+  ];
+  for (const [re, label] of junkPatterns) {
+    if (re.test(text)) {
+      return {
+        plausible: false,
+        reasons: [`reject: ${label}`],
+      };
+    }
   }
-  return JSON.parse(result.stdout || '[]');
+  // 2) When a `site:` restrictor was set, the URL must actually live on
+  //    that domain. Web search engines sometimes return adjacent results
+  //    even with a `site:` filter; we enforce it.
+  if (site && url && !url.includes(site)) {
+    return {
+      plausible: false,
+      reasons: [`reject: site ${site} not matched by ${url || '<no url>'}`],
+    };
+  }
+  if (site && url) reasons.push(`site anchor: ${site}`);
+  // 3) Topic anchor — at least one keyword from the query must appear
+  //    in the title/excerpt/url. Drops the `site:` operator before
+  //    deriving keywords so the anchor isn't trivially satisfied by the
+  //    restrictor itself.
+  const cleanedQuery = query.replace(/site:\S+/gi, '').trim();
+  const tokens = keywords(cleanedQuery);
+  const matched = tokens.filter((t) => lower.includes(t));
+  const needed = tokens.length >= 2 ? 1 : 0; // single-keyword queries auto-pass
+  if (matched.length < needed) {
+    return {
+      plausible: false,
+      reasons: [`weak topic anchor: ${matched.join(', ') || 'none'}`],
+    };
+  }
+  reasons.push(`topic anchor: ${matched.join(', ') || 'inferred'}`);
+  // 4) Profile-specific gates. Cheap heuristics; the scout itself
+  //    applies the real taste.
+  if (profile === 'regulatory-source'
+    && !/\b(gov|government|official|regulation|directive|article|paragraph|act\b|law|standard|iso)\b/i.test(text)) {
+    reasons.push('weak regulatory signal');
+  }
+  if (profile === 'design-system-page'
+    && !/\b(design system|component|pattern|guideline|do and don|do\/don|principle|usage)\b/i.test(text)) {
+    reasons.push('weak design-system signal');
+  }
+  if (profile === 'gov-pattern' && !site
+    && !/\b(borger|virk|sundhed|skat|digst|gov\.|government|public sector|borgerservice|kommune|ministry)\b/i.test(text)) {
+    reasons.push('weak gov signal');
+  }
+  // Soft signals don't downgrade plausibility on their own; they record
+  // a note the human can use when triaging the preflight log.
+  return { plausible: true, reasons };
 }
 
 function fetchReadme(fullName) {
@@ -637,10 +1097,10 @@ function assess(text, labelText = text, query = '') {
   ];
   const hardReject = rejects.find(([pattern]) => pattern.test(label));
   const categories = {
-    signal: /signal|observation|event log|event|log|trace|telemetry|behavior|click|issue|ticket|feedback|error|incident|metric|workflow|sensor|audit|design|pattern|principle|prompt|skill/i,
-    interpretation: /interpret|detect|classif|diagnos|infer|analy[sz]|discover|predict|score|validate|validation|quality|rule|why|principle|decision|tradeoff/i,
-    action: /decision|action|adapt|remediat|repair|fix|restart|rollback|runbook|route|trigger|automate|rollout|clean|recommend|resolve|apply|use/i,
-    memory: /learn|memory|remember|history|outcome|feedback loop|closed loop|improve|train|preference|knowledge|state|policy|accepted|rejected|iteration|principles/i,
+    signal: /signal|observation|event log|event|log|trace|telemetry|behavior|click|issue|ticket|feedback|error|incident|metric|workflow|sensor|audit|design|pattern|principle|prompt|skill|vulnerabilit|secret|sbom|sarif|cve|dependency|finding|provenance|attestation|scanner|sast|supply chain/i,
+    interpretation: /interpret|detect|classif|diagnos|infer|analy[sz]|discover|predict|score|scan|scanner|validate|validation|quality|rule|why|principle|decision|tradeoff|risk|policy|compliance|threat|exploit/i,
+    action: /decision|action|adapt|remediat|repair|fix|restart|rollback|runbook|route|trigger|automate|rollout|clean|recommend|resolve|apply|use|report|alert|block|enforce|verify|sign|attest|triage/i,
+    memory: /learn|memory|remember|history|outcome|feedback loop|closed loop|improve|train|preference|knowledge|state|policy|accepted|rejected|iteration|principles|baseline|inventory|bill of materials|provenance/i,
   };
   const matched = Object.entries(categories)
     .filter(([, pattern]) => pattern.test(normalized))
@@ -941,6 +1401,11 @@ function normalizePendingGem(pending, rank) {
   const source = metaInput.source || pending.source || {};
   const rankNum = Number.parseInt(metaInput.rank || rank, 10);
   const id = String(metaInput.id || rank).padStart(3, '0');
+  const isWeb = source.backend === 'web'
+    || (!source.repo && (source.url || source.canonical_url));
+  const url = source.url || pending.url || null;
+  const canonical = source.canonical_url
+    || (url && isWeb ? canonicalizeUrl(url) : null);
   const meta = {
     id,
     rank: Number.isFinite(rankNum) ? rankNum : Number.parseInt(rank, 10),
@@ -955,11 +1420,22 @@ function normalizePendingGem(pending, rank) {
     ecosystem: metaInput.ecosystem || pending.ecosystem || null,
     profile: metaInput.profile || pending.profile || null,
     search_kind: metaInput.search_kind || pending.search_kind || null,
-    source: {
-      repo: source.repo || pending.repo || null,
-      path: source.path || pending.path || '.repo',
-      url: source.url || pending.url || null,
-    },
+    source: isWeb
+      ? {
+          backend: 'web',
+          url,
+          canonical_url: canonical || (url ? canonicalizeUrl(url) : null),
+          title: source.title || metaInput.title || pending.title || null,
+          favicon: source.favicon || null,
+          screenshot_path: source.screenshot_path || null,
+          fetched_at: source.fetched_at || null,
+        }
+      : {
+          backend: 'github',
+          repo: source.repo || pending.repo || null,
+          path: source.path || pending.path || '.repo',
+          url,
+        },
   };
   return {
     meta,
@@ -969,9 +1445,7 @@ function normalizePendingGem(pending, rank) {
 }
 
 function sourceKeyForGem(gem) {
-  const repo = gem.meta.source?.repo;
-  const sourcePath = gem.meta.source?.path || '.repo';
-  return repo ? `${repo}:${sourcePath}` : null;
+  return deriveSourceKey(gem.meta);
 }
 
 async function updateManifestForGem(runId, meta, duplicate) {
@@ -1119,9 +1593,7 @@ async function finalizeRun(input) {
 }
 
 function sourceKeyForMeta(meta) {
-  const repo = meta.source?.repo;
-  const sourcePath = meta.source?.path || '.repo';
-  return repo ? `${repo}:${sourcePath}` : null;
+  return deriveSourceKey(meta);
 }
 
 function metric(value, fallback = 0) {

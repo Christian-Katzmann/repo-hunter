@@ -4,7 +4,7 @@
     "name": "repo-hunter",
     "kind": "app",
     "stakes": "medium",
-    "summary": "Single-user macOS app that orchestrates an overnight Claude Code agent swarm to hunt GitHub for opinionated, leveraged 'gem' workflows. Spawns real `claude` runs with a $10 budget cap, writes findings to digest/runs/<TS>/, persists cross-run memory in state/findings.db, presented in a local Node viewer + appified WebKit shell."
+    "summary": "Single-user macOS app that orchestrates overnight Claude/Codex agent hunts for opinionated, leveraged 'gem' workflows. The viewer-spawned Claude path has a $10 budget cap, findings are written to digest/runs/<TS>/, cross-run memory lives in state/findings.db, and the local Node viewer is wrapped in an appified WebKit shell."
   },
   "entrypoints": {
     "canonical": "AGENTS.md",
@@ -18,23 +18,26 @@
     "verification": true,
     "safety": true,
     "recovery": true,
-    "modules": false,
+    "modules": true,
     "memory": false,
     "probes": false,
-    "maintenance": true
+    "maintenance": true,
+    "computed_layer": true
   },
   "paths": {
     "commands": ".adx/commands.json",
     "verification": ".adx/verification.json",
     "risks": ".adx/risks.json",
-    "recovery": ".adx/recovery.md"
+    "recovery": ".adx/recovery.md",
+    "modules": ".adx/modules/index.json",
+    "computed_layer": ".adx/computed-layer.json"
   },
   "notes": {
     "memory_contract_skipped": "state/findings.db (SQLite) is the cross-run memory per SKILL.md core principle #4; a separate .adx/journal.jsonl would duplicate the function and rot.",
-    "modules_skipped": "Only 5 top-level dirs (orchestrator/, viewer/, state/, scripts/, digest/) and they are clearly named.",
+    "modules_added": "Added after the viewer/server surfaces grew large enough that future agents benefit from explicit boundaries.",
     "probes_skipped": "The system's purpose is taste-driven evaluation; a second-order eval layer would dilute it."
   },
   "last_audit": ".adx/audit/latest.json",
-  "last_verified": "2026-05-03T18:36:48Z",
-  "last_implementation": ".adx/implementation/2026-05-03T183648Z.json"
+  "last_verified": "2026-05-07T17:21:53Z",
+  "last_implementation": ".adx/implementation/2026-05-07T172153Z.json"
 }

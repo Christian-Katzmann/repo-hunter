@@ -37,7 +37,7 @@
     }
   ],
   "notes": {
-    "no_test_suite": "This repo has no automated test suite. The five probes above are the cheap-proof layer. Real behavioral verification of orchestrator changes still requires a $10 hunt — there is no shortcut.",
+    "no_test_suite": "This repo has no automated test suite. The six probes above are the cheap-proof layer. Real behavioral verification of orchestrator changes still requires a user-approved hunt — there is no shortcut.",
     "probe_locations": "Each probe ID resolves to a command in .adx/commands.json (safety: read_only)."
   }
 }
