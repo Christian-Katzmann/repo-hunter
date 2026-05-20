@@ -16,6 +16,38 @@ The repo-hunter terminal is the bottom run-panel in the viewer — one panel per
 - Cost-cap is per-run and soft (warns, then auto-stops with explanation in the closer). It is not a hard wallet across runs.
 - Mobile breakpoint pattern (bottom-sheet vs collapsed-default) is a design decision locked inside Step 1.3, not pre-committed here.
 
+### Phase 3 locks (from Step 3.1)
+
+These are the cross-cutting design decisions for the Learning Surface. Steps 3.2 – 3.5 reference them by name rather than re-grilling.
+
+**Closer card learning insights — three, in priority order.** Each computes from a small server endpoint on the `runs` + `gems` tables, cached per-run.
+
+1. **Duplicate-of-prior-approved** — "5 of 8 finds are already in your shortlist (3 new)". The first question Christian asks post-run is "did this hunt teach me anything new?" If most finds are already approved, the hunt was efficient at *re-confirming*, not at *discovering*. Highest cognitive value at a glance.
+2. **Cost-vs-comparable** — "$2.40 vs $1.10 median across 7 similar runs (backend + depth + topic-family)". The only signal that improves *future* prompts. A 2× anomaly suggests the prompt or depth wants tightening before the next hunt.
+3. **Scout missed-coverage** — "Scout `pkg-rust` returned zero finds — broaden the topic or drop the scout next time." Directly actionable for re-hunts: surfaces the scout whose seat was wasted.
+
+*Dropped: phase-budget anomaly.* It's diagnostic noise on a `completed` run — slow phases are interesting only when something broke. It lives instead in the diagnostic-recovery branch of the closer for `errored` runs, where slow-phase context hints at the root cause.
+
+**Scrubber placement — horizontal track fused into the phase ribbon area.** A thin time track sits directly below the phase ribbon, so the ribbon and the scrubber share one temporal axis: the ribbon is the *phase view* of time; the scrubber is the *moment view*. The above-the-log territory is already saturated (status, ribbon, roster, rail, chips, errors, recent, filter bar) — a side rail conflicts with vertical compactness, and a button-invoked overlay adds friction for a feature that should feel continuous. The scrubber stays hidden until the run is mature (≥ 60s elapsed) so short hunts don't carry empty chrome.
+
+**Pin placement — single floating pin per session, set by clicking a row's time-gutter timestamp.** Christian's actual workflow is "I stepped away, what's new since?" — that's one pin, not many. Per-row gutter buttons add visual noise on every row; right-click is undiscoverable on Mac. Reusing the existing timestamp as the click target gives a per-row affordance with zero new chrome. Once pinned, the row sprouts a small pin glyph in its gutter; the toolbar gains a "since pin" filter toggle. Clicking the pinned row's timestamp again clears the pin. A second affordance — a "pin here" button in the panel toolbar — pins the top-most visible row, for users scrolled mid-log who want to pin without finding a timestamp.
+
+**Confidence-recolor threshold — N = 5 historical landings per scout.** Below 5 the binary approval/reject rate is too noisy (a single anomalous decision moves the rate by 20%+); above 10 most scouts wouldn't qualify cold. N = 5 is the standard product-analytics floor for a binary rate signal and matches the typical 5–15 candidates a scout emits per hunt — most established scouts cross the threshold within 1–2 runs. Cold-start (< 5) shows raw scout-emitted confidence with a small `?` badge. **Ship recolor on `(scout, all-confidences)` first**; add the `(scout, confidence-bucket)` subdivision in a follow-up only if data density supports it (the campaign explicitly accepts this as a known sparsity risk in Step 3.4's open questions).
+
+**Rehearsal flow — inline expansion of the existing new-run modal.** Clicking "rehearse" unfolds a *Rehearsal preview* section below the form, above the footer. Form fields stay visible and editable so the user can amend and re-rehearse without losing state. Modal-replacement breaks form state; a separate step adds navigation friction; inline expansion keeps the mental model "I am about to launch — show me the projection of *this* launch."
+
+*Hard-block boundary:* only block launch on conditions the user cannot fix from inside the modal — `gh auth missing`, no model API key, orchestrator binary not found. Everything else (rate-limit close to cap, prompt references a retired model, scout count looks wrong for query breadth) is a soft-warn with a "launch anyway" button. A hard block must come with a *path-out link* (e.g., "run `gh auth login` in your terminal") rather than dead-ending the rehearsal.
+
+**Preference vs technical — the slice line.** These three are Christian-taste calls; future steps should respect them without re-grilling:
+- Insight priority order (duplicate-first vs cost-first vs missed-coverage-first).
+- Single-pin vs many-pins behavior.
+- Rehearsal-as-soft-warn vs hard-gate posture.
+
+These three are technically determined and should not be revisited as taste:
+- Scrubber sits with the phase ribbon (only unsaturated slot).
+- N = 5 (statistical floor for a binary rate).
+- Hard-block boundary = "cannot be amended in the modal" (logical necessity).
+
 ## How prompts work in this campaign
 
 Each step activates a skill or runs a command and pastes a short prompt. The prompt provides only what the agent cannot know on its own:
@@ -39,7 +71,7 @@ Each step activates a skill or runs a command and pastes a short prompt. The pro
 
 - [x] Step 2.1 — Status surfaces: spend velocity, GH rate-limit, ETA range, per-phase elapsed, density toggle
 - [x] Step 2.2 — Above-the-log: scout roster, filter-by-scout, top-finds rail
-- [ ] Step 2.3 — During-run guardrails: cost-cap auto-stop, quiet detector, noteworthy-when-collapsed
+- [x] Step 2.3 — During-run guardrails: cost-cap auto-stop, quiet detector, noteworthy-when-collapsed
 
 ### Phase 3 — Learning Surface: the terminal teaches and rehearses
 
