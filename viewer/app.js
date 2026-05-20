@@ -2380,6 +2380,18 @@ const runPanelEls = (() => {
       copyLog:     el.querySelector('.run-panel-copy-log'),
       copySum:     el.querySelector('.run-panel-copy-summary'),
       copyDiag:    el.querySelector('.run-panel-copy-diagnostic'),
+      // Session 4 / Step 2.2 — scout roster, top-finds rail, scout-filter bar
+      roster:        el.querySelector('.run-panel-roster'),
+      rosterToggle:  el.querySelector('.run-panel-roster-toggle'),
+      rosterCount:   el.querySelector('.run-panel-roster-count'),
+      rosterGrid:    el.querySelector('.run-panel-roster-grid'),
+      rail:          el.querySelector('.run-panel-rail'),
+      railToggle:    el.querySelector('.run-panel-rail-toggle'),
+      railCount:     el.querySelector('.run-panel-rail-count'),
+      railGrid:      el.querySelector('.run-panel-rail-grid'),
+      filterBar:     el.querySelector('.run-panel-filter'),
+      filterName:    el.querySelector('.run-panel-filter-name'),
+      filterClear:   el.querySelector('.run-panel-filter-clear'),
     };
   }
   return out;
@@ -2494,6 +2506,16 @@ function emptyPanelState() {
     // an undermatch — sample badge surfaces N so the user can read it
     // as confidence). { p25Ms, p75Ms, sampleN } | null.
     eta: null,
+    // ─── Session 4 / Step 2.2 — above-the-log surfaces ───────────────
+    //
+    // scoutFilter is the groupId (matches row.dataset.scoutGroupId) of the
+    // scout currently narrowing the log; null = unfiltered. The roster
+    // owns toggle behaviour: click a tile to set, click the same tile (or
+    // the filter bar's clear button) to unset.
+    scoutFilter: null,
+    scoutFilterLabel: null,
+    rosterCollapsed: false,
+    railCollapsed: false,
   };
 }
 
@@ -3458,6 +3480,29 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
   }
   setLogDensity(backend, readSavedLogDensity(backend), { skipPersist: true });
 
+  // ── scout roster + top-finds rail collapse (Step 2.2) ──
+  if (els.rosterToggle) {
+    els.rosterToggle.addEventListener('click', () => {
+      const st = runPanelState[backend];
+      if (!st) return;
+      st.rosterCollapsed = !st.rosterCollapsed;
+      writeSavedRosterCollapsed(backend, st.rosterCollapsed);
+      applyRosterCollapsed(backend);
+    });
+  }
+  if (els.railToggle) {
+    els.railToggle.addEventListener('click', () => {
+      const st = runPanelState[backend];
+      if (!st) return;
+      st.railCollapsed = !st.railCollapsed;
+      writeSavedRailCollapsed(backend, st.railCollapsed);
+      applyRailCollapsed(backend);
+    });
+  }
+  if (els.filterClear) {
+    els.filterClear.addEventListener('click', () => setScoutFilter(backend, null));
+  }
+
   // ── scroll-rejoin chip (Session 2 feature 12) ──
   // The log is auto-scroll-pinned only when the user is at the bottom;
   // when they scroll up, auto-scroll pauses (Session 1 behavior). The
@@ -4367,6 +4412,8 @@ function appendScoutSpawn(backend, ev, row) {
   } else {
     updateScoutSummaryLabel(entry);
   }
+  renderScoutRoster(backend);
+  applyScoutFilterToLog(backend);
   return entry.summaryRow || row;
 }
 
@@ -4393,6 +4440,8 @@ function appendScoutReturn(backend, ev, row) {
     entry.summaryRow.dataset.showIn = classifyEventLayer(ev);
     updateScoutSummaryLabel(entry);
   }
+  renderScoutRoster(backend);
+  applyScoutFilterToLog(backend);
   return entry.summaryRow || row;
 }
 
@@ -4400,7 +4449,12 @@ function bumpScoutCandidateCount(backend, ev) {
   const entry = scoutEntryFor(backend, ev);
   if (!entry) return;
   entry.candidateCount += 1;
+  // Track lastTs from the candidate event so "time since last event" in
+  // the roster bumps even when no scout-return has landed yet.
+  const ts = eventTimestampMs(ev);
+  if (Number.isFinite(ts)) entry.lastTs = ts;
   updateScoutSummaryLabel(entry);
+  renderScoutRoster(backend);
 }
 
 // Determine if a pair of prose events should join into one paragraph.
@@ -4665,6 +4719,20 @@ function showRunPanel(backend, { config, runId, startedAt, status = 'running', m
   if (els.chipStrip) { els.chipStrip.innerHTML = ''; els.chipStrip.hidden = true; }
   if (els.errorTray) { els.errorTray.innerHTML = ''; els.errorTray.hidden = true; }
   if (els.recent) { els.recent.innerHTML = ''; els.recent.hidden = true; }
+  // Reset Session 4 / Step 2.2 surfaces (roster, top-finds rail, filter).
+  if (els.rosterGrid) els.rosterGrid.innerHTML = '';
+  if (els.roster) els.roster.hidden = true;
+  if (els.railGrid) els.railGrid.innerHTML = '';
+  if (els.rail) els.rail.hidden = true;
+  if (els.filterBar) els.filterBar.hidden = true;
+  // Apply persisted roster/rail collapse choice (per-backend) before any
+  // first render so the strip doesn't flash open on a fresh hunt.
+  st.rosterCollapsed = readSavedRosterCollapsed(backend);
+  st.railCollapsed = readSavedRailCollapsed(backend);
+  applyRosterCollapsed(backend);
+  applyRailCollapsed(backend);
+  // Clear any leftover scout-filter from a previous panel render.
+  setScoutFilter(backend, null);
   // Reset the per-panel render bookkeeping so the next event opens a
   // fresh time-bucket, fresh cluster, fresh prose paragraph, fresh
   // scroll-away state. Same lifecycle as the panel itself.
@@ -4848,6 +4916,289 @@ function chipRepoLabel(repo) {
     return tail.length <= 22 ? tail : tail.slice(0, 21) + '…';
   }
   return repo.slice(0, 21) + '…';
+}
+
+// ─── scout roster + filter + top-finds rail (Step 2.2) ──────
+//
+// Three render layers above the log. All read from existing state:
+//   - roster: logRenderState[backend].scouts (Map populated by Session 3
+//     scout-handle helpers). One tile per ready scout. Click → filter.
+//   - filter bar: runPanelState[backend].scoutFilter — set/clear via tile
+//     click or the "clear" button. Hides log rows whose dataset.scoutGroupId
+//     doesn't match; non-scout rows hide too (a filtered view is *this
+//     scout's* events).
+//   - rail: runPanelState[backend].candidates ranked by confidence. Tie-
+//     break is recency (later → higher) so a same-confidence freshly-landed
+//     gem visibly bumps the rail; pure-confidence ranking would have the
+//     rail look frozen even as new strong finds arrived.
+const RAIL_TOP_N = 5;
+const ROSTER_COLLAPSED_KEY = 'repo-hunter:roster-collapsed:v1';
+const RAIL_COLLAPSED_KEY   = 'repo-hunter:rail-collapsed:v1';
+const SCOUT_STATE_LABEL = {
+  'sent out':       'searching',
+  'returned':       'returned',
+  'returned empty': 'empty',
+  'timed out':      'timed out',
+};
+function scoutTileState(entry) {
+  // Map the entry's outcome onto a small vocabulary the tile can colorise.
+  // Lands a known label on every entry; defaults to "searching" until a
+  // return event sets entry.outcome to anything else.
+  const out = entry?.outcome || 'sent out';
+  return SCOUT_STATE_LABEL[out] || out;
+}
+function scoutTileStateClass(stateLabel) {
+  if (stateLabel === 'returned')  return 'returned';
+  if (stateLabel === 'empty')     return 'empty';
+  if (stateLabel === 'timed out') return 'timedout';
+  return 'searching';
+}
+function readSavedRosterCollapsed(backend) {
+  try {
+    const raw = localStorage.getItem(ROSTER_COLLAPSED_KEY);
+    if (!raw) return false;
+    return Boolean(JSON.parse(raw)?.[backend]);
+  } catch { return false; }
+}
+function writeSavedRosterCollapsed(backend, collapsed) {
+  try {
+    const raw = localStorage.getItem(ROSTER_COLLAPSED_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed[backend] = !!collapsed;
+    localStorage.setItem(ROSTER_COLLAPSED_KEY, JSON.stringify(parsed));
+  } catch {}
+}
+function readSavedRailCollapsed(backend) {
+  try {
+    const raw = localStorage.getItem(RAIL_COLLAPSED_KEY);
+    if (!raw) return false;
+    return Boolean(JSON.parse(raw)?.[backend]);
+  } catch { return false; }
+}
+function writeSavedRailCollapsed(backend, collapsed) {
+  try {
+    const raw = localStorage.getItem(RAIL_COLLAPSED_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed[backend] = !!collapsed;
+    localStorage.setItem(RAIL_COLLAPSED_KEY, JSON.stringify(parsed));
+  } catch {}
+}
+
+function applyRosterCollapsed(backend) {
+  const els = runPanelEls[backend];
+  const st = runPanelState[backend];
+  if (!els?.roster || !st) return;
+  const collapsed = !!st.rosterCollapsed;
+  els.roster.classList.toggle('is-collapsed', collapsed);
+  if (els.rosterToggle) {
+    els.rosterToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    els.rosterToggle.title = collapsed ? 'Expand roster' : 'Collapse roster';
+  }
+}
+function applyRailCollapsed(backend) {
+  const els = runPanelEls[backend];
+  const st = runPanelState[backend];
+  if (!els?.rail || !st) return;
+  const collapsed = !!st.railCollapsed;
+  els.rail.classList.toggle('is-collapsed', collapsed);
+  if (els.railToggle) {
+    els.railToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    els.railToggle.title = collapsed ? 'Expand top finds' : 'Collapse top finds';
+  }
+}
+
+function formatSinceShort(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const s = Math.floor(ms / 1000);
+  if (s < 5)   return 'now';
+  if (s < 60)  return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60)  return `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+// renderScoutRoster paints one tile per scout, sorted by first appearance
+// (groupId — scout-handle helpers assign monotonically increasing ids, so
+// the order stays stable across re-renders). The Codex non-ready "pending"
+// spawn at viewer/app.js:5465 is already filtered upstream — scoutEntryFor
+// short-circuits when ready === false — so the roster never double-counts.
+function renderScoutRoster(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  const lst = logRenderState[backend];
+  if (!els?.roster || !st || !lst) return;
+  const entries = [...lst.scouts.values()];
+  // Stable sort by numeric tail of groupId (e.g. "s3" → 3).
+  entries.sort((a, b) => {
+    const an = Number(String(a.groupId || '').slice(1)) || 0;
+    const bn = Number(String(b.groupId || '').slice(1)) || 0;
+    return an - bn;
+  });
+  if (!entries.length) {
+    els.roster.hidden = true;
+    if (els.rosterGrid) els.rosterGrid.innerHTML = '';
+    if (els.rosterCount) els.rosterCount.textContent = '0';
+    return;
+  }
+  els.roster.hidden = false;
+  if (els.rosterCount) els.rosterCount.textContent = String(entries.length);
+  const grid = els.rosterGrid;
+  if (!grid) return;
+  grid.innerHTML = '';
+  const now = Date.now();
+  const activeFilter = st.scoutFilter;
+  for (const entry of entries) {
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = 'scout-tile';
+    tile.dataset.scoutGroupId = entry.groupId;
+    const stateLabel = scoutTileState(entry);
+    tile.dataset.state = scoutTileStateClass(stateLabel);
+    if (activeFilter && activeFilter === entry.groupId) tile.classList.add('is-active');
+    const lastTs = Number(entry.lastTs);
+    const sinceMs = Number.isFinite(lastTs) ? (now - lastTs) : null;
+    const since = sinceMs != null ? formatSinceShort(sinceMs) : '';
+    const finds = entry.candidateCount || 0;
+    const label = entry.label || entry.key || 'scout';
+    tile.title = `${label} · ${stateLabel}${entry.duration ? ` (${entry.duration})` : ''}${since ? ` · ${since} ago` : ''}${finds ? ` · ${finds} find${finds === 1 ? '' : 's'}` : ''}\nClick to filter the log to this scout.`;
+    tile.innerHTML = `
+      <span class="scout-tile-name">${escapeHtml(label)}</span>
+      <span class="scout-tile-state">${escapeHtml(stateLabel)}</span>
+      <span class="scout-tile-meta">
+        <span class="scout-tile-finds${finds ? ' has-finds' : ''}" aria-label="${finds} find${finds === 1 ? '' : 's'}">${finds}</span>
+        <span class="scout-tile-since" aria-label="time since last event">${escapeHtml(since)}</span>
+      </span>
+    `;
+    tile.addEventListener('click', () => toggleScoutFilter(backend, entry.groupId, label));
+    grid.appendChild(tile);
+  }
+}
+
+// renderTopFindsRail paints the top-N candidates by confidence. Tie-break:
+// later candidates outrank earlier ones with the same confidence (recency).
+// Confidence-less candidates fall to the bottom and only fill empty slots.
+function renderTopFindsRail(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  if (!els?.rail || !st) return;
+  const all = (st.candidates || []).map((c, idx) => ({ c, idx }));
+  if (!all.length) {
+    els.rail.hidden = true;
+    if (els.railGrid) els.railGrid.innerHTML = '';
+    if (els.railCount) els.railCount.textContent = '0';
+    return;
+  }
+  const ranked = all
+    .slice()
+    .sort((a, b) => {
+      const ac = typeof a.c.confidence === 'number' ? a.c.confidence : -1;
+      const bc = typeof b.c.confidence === 'number' ? b.c.confidence : -1;
+      if (bc !== ac) return bc - ac;
+      // Recency tie-break: later arrival wins. idx is monotonic with arrival.
+      return b.idx - a.idx;
+    })
+    .slice(0, RAIL_TOP_N);
+  els.rail.hidden = false;
+  if (els.railCount) els.railCount.textContent = String(ranked.length);
+  const grid = els.railGrid;
+  if (!grid) return;
+  grid.innerHTML = '';
+  for (const { c, idx } of ranked) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'rail-card';
+    card.dataset.idx = String(idx);
+    const conf = (typeof c.confidence === 'number') ? c.confidence : null;
+    if (conf != null) card.dataset.confidence = String(Math.round(conf * 100));
+    const repoLabel = chipRepoLabel(c.repo);
+    const headline = c.headline ? c.headline : '';
+    const scout = c.scout || '';
+    const confDisplay = conf != null ? fmtConf(conf) : '—';
+    const titleBits = [c.repo, c.headline, scout ? `via ${scout}` : null].filter(Boolean);
+    card.title = titleBits.join(' · ');
+    card.setAttribute('aria-label', `Top finding ${c.repo || 'candidate'} confidence ${confDisplay}`);
+    card.innerHTML = `
+      <span class="rail-card-conf" aria-hidden="true">${escapeHtml(confDisplay)}</span>
+      <span class="rail-card-body">
+        <span class="rail-card-repo">${escapeHtml(repoLabel)}</span>
+        ${headline ? `<span class="rail-card-headline">${escapeHtml(headline)}</span>` : ''}
+        ${scout ? `<span class="rail-card-scout">via ${escapeHtml(scout)}</span>` : ''}
+      </span>
+    `;
+    card.addEventListener('click', () => navigateToChip(backend, idx));
+    grid.appendChild(card);
+  }
+}
+
+// toggleScoutFilter handles the "click same scout to clear" convention.
+// Clicking a different scout swaps the filter; clicking the active one
+// (or the bar's clear button) leaves filter mode.
+function toggleScoutFilter(backend, groupId, label) {
+  const st = runPanelState[backend];
+  if (!st) return;
+  if (st.scoutFilter === groupId) {
+    setScoutFilter(backend, null);
+    return;
+  }
+  setScoutFilter(backend, groupId, label);
+}
+
+function setScoutFilter(backend, groupId, label) {
+  const st = runPanelState[backend];
+  const els = runPanelEls[backend];
+  if (!st || !els) return;
+  st.scoutFilter = groupId || null;
+  st.scoutFilterLabel = groupId ? (label || null) : null;
+  if (els.log) {
+    if (st.scoutFilter) els.log.dataset.scoutFilter = st.scoutFilter;
+    else delete els.log.dataset.scoutFilter;
+  }
+  applyScoutFilterToLog(backend);
+  renderScoutFilterBar(backend);
+  // The roster paints the active tile differently; cheap to re-render.
+  renderScoutRoster(backend);
+  // Search matches change when row visibility changes — keep find counts
+  // honest after filter changes.
+  refreshLogSearchAfterMutation(backend);
+}
+
+function applyScoutFilterToLog(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  if (!els?.log || !st) return;
+  const target = st.scoutFilter;
+  const rows = els.log.querySelectorAll('.log-row');
+  if (!target) {
+    for (const row of rows) row.classList.remove('scout-filtered-out');
+    return;
+  }
+  for (const row of rows) {
+    const gid = row.dataset.scoutGroupId;
+    row.classList.toggle('scout-filtered-out', gid !== target);
+  }
+}
+
+function renderScoutFilterBar(backend) {
+  const els = runPanelEls[backend];
+  const st  = runPanelState[backend];
+  if (!els?.filterBar || !st) return;
+  if (!st.scoutFilter) {
+    els.filterBar.hidden = true;
+    return;
+  }
+  els.filterBar.hidden = false;
+  if (els.filterName) {
+    els.filterName.textContent = st.scoutFilterLabel || st.scoutFilter || 'scout';
+  }
+}
+
+// Called after the scout entry's outcome / candidateCount / lastTs has
+// changed. Cheap re-render of just the roster + rail; status row owns its
+// own re-render path so we don't touch it here.
+function refreshRosterAndRail(backend) {
+  renderScoutRoster(backend);
+  renderTopFindsRail(backend);
 }
 
 // ─── error tray (Session 3 feature 4) ─────────────────────
@@ -5764,6 +6115,11 @@ setInterval(() => {
     // that picks up the wall-clock delta on the active phase chip.
     if (st.mode === 'live' && st.status === 'running') {
       renderPhaseRibbon(backend);
+      // The scout roster's "time since last event" label drifts every
+      // second; piggyback on the same heartbeat tick so it stays honest
+      // without spinning up an extra interval. Cheap re-render: only the
+      // tiles already mounted, none of the log body.
+      renderScoutRoster(backend);
     }
   }
 }, 1000);
@@ -6341,6 +6697,11 @@ function handleStreamEvent(backend, ev) {
     if (last) last.rowEl = rowEl;
     bumpScoutCandidateCount(backend, ev);
     renderChipStrip(backend);
+    renderTopFindsRail(backend);
+    // If the filter is active and this candidate's scout matches, the new
+    // row needs the filter applied immediately or it'll briefly show even
+    // when filtered out.
+    applyScoutFilterToLog(backend);
   }
   // Watermark advances per accepted event, regardless of how the row
   // landed in the DOM (folded/clustered/merged). This is what the

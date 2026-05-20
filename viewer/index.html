@@ -178,6 +178,37 @@
       </div>
       <div class="run-panel-phase-summary" aria-live="polite"></div>
       <!--
+        Scout roster (Session 4 / Step 2.2). Live grid of every scout the
+        run has spawned: name, state, finds count, time since last event.
+        Click a tile to filter the log to that scout's events. Click again
+        (or the cleared indicator above the log) to leave filter mode.
+        Collapsible — when minimised, only the row count + active filter
+        survive so the panel stays compact.
+      -->
+      <div class="run-panel-roster" role="region" aria-label="Scouts" hidden>
+        <button type="button" class="run-panel-roster-toggle" aria-expanded="true" title="Collapse roster">
+          <span class="run-panel-roster-caret" aria-hidden="true">▾</span>
+          <span class="run-panel-roster-title">scouts</span>
+          <span class="run-panel-roster-count" aria-hidden="true">0</span>
+        </button>
+        <div class="run-panel-roster-grid" role="list" aria-label="Scouts in flight"></div>
+      </div>
+      <!--
+        Top-finds rail (Session 4 / Step 2.2). Promotes the top-N
+        highest-confidence candidates to a small visible rail near the
+        top. Distinct from `run-panel-chips` (chronological) and
+        `run-panel-recent` (recency). Updates as new candidates beat
+        the current set. Collapsible.
+      -->
+      <div class="run-panel-rail" role="region" aria-label="Top findings" hidden>
+        <button type="button" class="run-panel-rail-toggle" aria-expanded="true" title="Collapse top finds">
+          <span class="run-panel-rail-caret" aria-hidden="true">▾</span>
+          <span class="run-panel-rail-title">top finds</span>
+          <span class="run-panel-rail-count" aria-hidden="true">0</span>
+        </button>
+        <div class="run-panel-rail-grid" role="list" aria-label="Top findings ranked by confidence"></div>
+      </div>
+      <!--
         Live "found gems" chip strip (Session 3 feature 2). Grows
         horizontally with each candidate landed; click jumps the log
         to the corresponding finding row, or deep-links to the gem
@@ -192,6 +223,16 @@
       -->
       <div class="run-panel-errors" role="region" aria-label="Errors" hidden></div>
       <div class="run-panel-recent" role="list" aria-label="Recent meaningful events" hidden></div>
+      <!--
+        Filter-by-scout indicator (Session 4 / Step 2.2). Surfaces above
+        the log whenever scoutFilter is set; click clears the filter.
+        Hidden when no filter is active.
+      -->
+      <div class="run-panel-filter" role="status" aria-live="polite" hidden>
+        <span class="run-panel-filter-label">filtering:</span>
+        <span class="run-panel-filter-name"></span>
+        <button type="button" class="run-panel-filter-clear" aria-label="Clear scout filter" title="Show all log events">clear</button>
+      </div>
       <!--
         Wrapper holds the scrollable log + the floating scroll-rejoin chip
         (Session 2 feature 12). The chip sits inside the wrapper so it
@@ -255,9 +296,30 @@
         <span class="run-panel-vitals" aria-label="Run vitals"></span>
       </div>
       <div class="run-panel-phase-summary" aria-live="polite"></div>
+      <div class="run-panel-roster" role="region" aria-label="Scouts" hidden>
+        <button type="button" class="run-panel-roster-toggle" aria-expanded="true" title="Collapse roster">
+          <span class="run-panel-roster-caret" aria-hidden="true">▾</span>
+          <span class="run-panel-roster-title">scouts</span>
+          <span class="run-panel-roster-count" aria-hidden="true">0</span>
+        </button>
+        <div class="run-panel-roster-grid" role="list" aria-label="Scouts in flight"></div>
+      </div>
+      <div class="run-panel-rail" role="region" aria-label="Top findings" hidden>
+        <button type="button" class="run-panel-rail-toggle" aria-expanded="true" title="Collapse top finds">
+          <span class="run-panel-rail-caret" aria-hidden="true">▾</span>
+          <span class="run-panel-rail-title">top finds</span>
+          <span class="run-panel-rail-count" aria-hidden="true">0</span>
+        </button>
+        <div class="run-panel-rail-grid" role="list" aria-label="Top findings ranked by confidence"></div>
+      </div>
       <div class="run-panel-chips" role="list" aria-label="Found gems" hidden></div>
       <div class="run-panel-errors" role="region" aria-label="Errors" hidden></div>
       <div class="run-panel-recent" role="list" aria-label="Recent meaningful events" hidden></div>
+      <div class="run-panel-filter" role="status" aria-live="polite" hidden>
+        <span class="run-panel-filter-label">filtering:</span>
+        <span class="run-panel-filter-name"></span>
+        <button type="button" class="run-panel-filter-clear" aria-label="Clear scout filter" title="Show all log events">clear</button>
+      </div>
       <div class="run-log-wrap">
         <div class="run-log" data-layer="balance" data-density="comfortable" tabindex="0"></div>
         <button type="button" class="run-log-rejoin" hidden aria-live="polite">

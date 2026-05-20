@@ -1297,7 +1297,10 @@ body[data-notepad="off"] #notepad { display: none; }
   .run-panel.collapsed .run-panel-status,
   .run-panel.collapsed .run-panel-phase-summary,
   .run-panel.collapsed .run-panel-chips,
-  .run-panel.collapsed .run-panel-recent {
+  .run-panel.collapsed .run-panel-recent,
+  .run-panel.collapsed .run-panel-roster,
+  .run-panel.collapsed .run-panel-rail,
+  .run-panel.collapsed .run-panel-filter {
     display: none;
   }
   /* Stop button stays — a running hunt can still be ended from the
@@ -3986,6 +3989,317 @@ button.recent-event:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ── Scout roster (Step 2.2) ────────────────────────────────
+ * Lives below run-panel-status. A row of compact tiles — one per
+ * scout — that surfaces names, state, finds count, and a "last
+ * activity" timer. Clicking a tile filters the log to that scout's
+ * events (see .run-panel-filter below). Collapsible via the toggle
+ * button so a quiet panel only shows the count, not the full grid. */
+.run-panel-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.run-panel-roster[hidden] { display: none; }
+.run-panel-roster-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.run-panel-roster-toggle:hover { color: var(--text); }
+.run-panel-roster-caret {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 90ms ease;
+}
+.run-panel-roster.is-collapsed .run-panel-roster-caret {
+  transform: rotate(-90deg);
+}
+.run-panel-roster.is-collapsed .run-panel-roster-grid {
+  display: none;
+}
+.run-panel-roster-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 6px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.run-panel-roster-grid {
+  display: flex;
+  flex-wrap: wrap;          /* wrap into rows when many scouts run */
+  gap: 5px;
+}
+.scout-tile {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 100px;
+  max-width: 200px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--text);
+  text-align: left;
+  transition: border-color 80ms ease, background 80ms ease;
+}
+.scout-tile:hover {
+  border-color: var(--border-strong);
+  background: var(--bg);
+}
+.scout-tile.is-active {
+  border-color: var(--rh-state-signal);
+  background: rgba(127, 179, 158, 0.08);
+}
+.scout-tile-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scout-tile-state {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.scout-tile[data-state="searching"] .scout-tile-state { color: var(--rh-state-signal); }
+.scout-tile[data-state="returned"]  .scout-tile-state { color: var(--text); }
+.scout-tile[data-state="empty"]     .scout-tile-state { color: var(--muted); }
+.scout-tile[data-state="timedout"]  .scout-tile-state { color: #d69a9a; }
+.scout-tile-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.scout-tile-finds.has-finds {
+  color: var(--rh-state-signal);
+  font-weight: 600;
+}
+
+/* ── Top-finds rail (Step 2.2) ──────────────────────────────
+ * Promotes the top-N highest-confidence candidates to a small,
+ * visible rail near the top of the panel. Distinct from
+ * .run-panel-chips (chronological) and .run-panel-recent
+ * (recency). Cards are clickable — they navigate to the
+ * corresponding log row / gem detail. */
+.run-panel-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.run-panel-rail[hidden] { display: none; }
+.run-panel-rail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.run-panel-rail-toggle:hover { color: var(--text); }
+.run-panel-rail-caret {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 90ms ease;
+}
+.run-panel-rail.is-collapsed .run-panel-rail-caret {
+  transform: rotate(-90deg);
+}
+.run-panel-rail.is-collapsed .run-panel-rail-grid {
+  display: none;
+}
+.run-panel-rail-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 6px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.run-panel-rail-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rail-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 200px;
+  max-width: 320px;
+  padding: 5px 10px 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--text);
+  text-align: left;
+  transition: border-color 80ms ease, background 80ms ease;
+}
+.rail-card:hover {
+  border-color: var(--rh-state-signal);
+  background: rgba(127, 179, 158, 0.05);
+}
+.rail-card:focus-visible {
+  outline: 2px solid var(--rh-state-signal);
+  outline-offset: 2px;
+}
+.rail-card-conf {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  padding: 2px 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rh-state-signal);
+  background: rgba(127, 179, 158, 0.08);
+  border-radius: 3px;
+}
+.rail-card[data-confidence="60"] .rail-card-conf,
+.rail-card[data-confidence="61"] .rail-card-conf,
+.rail-card[data-confidence="62"] .rail-card-conf,
+.rail-card[data-confidence="63"] .rail-card-conf,
+.rail-card[data-confidence="64"] .rail-card-conf,
+.rail-card[data-confidence="65"] .rail-card-conf,
+.rail-card[data-confidence="66"] .rail-card-conf,
+.rail-card[data-confidence="67"] .rail-card-conf,
+.rail-card[data-confidence="68"] .rail-card-conf,
+.rail-card[data-confidence="69"] .rail-card-conf {
+  color: var(--muted);
+  background: var(--bg);
+}
+.rail-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+.rail-card-repo {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rail-card-headline {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rail-card-scout {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  opacity: 0.8;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* ── Scout filter indicator (Step 2.2) ──────────────────────
+ * Pinned just above the log whenever a scout filter is active.
+ * Click "clear" (or the active scout tile again) to drop back
+ * to the unfiltered view. */
+.run-panel-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-top: 1px solid var(--border);
+  background: rgba(127, 179, 158, 0.06);
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--text);
+}
+.run-panel-filter[hidden] { display: none; }
+.run-panel-filter-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.run-panel-filter-name {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--rh-state-signal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.run-panel-filter-clear {
+  margin-left: auto;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 2px 8px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 80ms ease, border-color 80ms ease;
+}
+.run-panel-filter-clear:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* Log rows hidden by the scout filter — visibility-only, so the
+ * find plumbing (which reads computed display) ignores them. */
+.run-log .log-row.scout-filtered-out { display: none !important; }
 
 .error-card {
   display: grid;
