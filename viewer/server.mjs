@@ -2058,6 +2058,176 @@ function getRunEtaPercentiles({ backend, depth: _depth } = {}) {
   };
 }
 
+// Step 3.2 — closer-card learning insights. Three post-run insights
+// computed from manifest.json + the runs/gems/gem_status/run_usage
+// tables. Locked priority (per Phase 3 locks in the campaign):
+//
+//   1. duplicate-of-prior-approved — "5 of 8 finds are already in your
+//      shortlist (3 new)". Compares this run's manifest source_keys to
+//      prior runs' gem_status entries (shortlist | approved). The first
+//      question Christian asks post-run is "did this teach me anything
+//      new?" — so this lands first.
+//   2. cost-vs-comparable — "$2.40 vs $1.10 median across 7 similar runs
+//      (claude)". A 2× anomaly is the only signal that improves *future*
+//      prompts. Comparable set is "same backend, excluding this run" —
+//      depth/topic-family aren't first-class columns yet (see
+//      getRunEtaPercentiles' note), so backend is the honest minimum.
+//   3. scout-missed-coverage — "Scout `wave1-3` returned zero finds —
+//      broaden the topic or drop the scout next time." Per-scout query
+//      promotions = 0 means the seat was wasted. Surfaces the bottom one
+//      so a re-hunt can act on it.
+//
+// Cache invalidates only when the run folder mutates (which doesn't
+// happen post-completion in practice). Manifest absence → empty
+// payload; the client renders "Learning summary not ready yet" rather
+// than blank chrome.
+const CLOSER_INSIGHTS_CACHE = new Map();
+const CLOSER_INSIGHTS_CACHE_MS = 5 * 60_000;
+
+async function getCloserInsights(runId) {
+  if (!runId) return null;
+  const cached = CLOSER_INSIGHTS_CACHE.get(runId);
+  if (cached && Date.now() - cached.ts < CLOSER_INSIGHTS_CACHE_MS) return cached.payload;
+
+  const manifestRaw = await safeRead(path.join(DIGEST, runId, 'manifest.json'));
+  if (!manifestRaw) return { runId, ready: false, insights: [] };
+  let manifest;
+  try { manifest = JSON.parse(manifestRaw); } catch { return { runId, ready: false, insights: [] }; }
+
+  const insights = [];
+
+  // ── 1. duplicate-of-prior-approved ──
+  // Manifest gems carry a source_key like "owner/repo:path" or "web:url".
+  // We compare against gem_status rows from OTHER runs (gs.run_id != runId)
+  // with status IN ('shortlist','approved'). Each source_key counts at
+  // most once toward each bucket — duplicate gem_status rows across runs
+  // are common and would otherwise inflate the prior_approved tally.
+  try {
+    const manifestGems = (manifest.gems || []).filter((g) => g && g.source_key);
+    const total = manifestGems.length;
+    if (total > 0) {
+      const sourceKeys = manifestGems.map((g) => g.source_key);
+      const inList = sourceKeys.map((k) => sq(k)).join(',');
+      const rows = dbQuery(`
+        SELECT DISTINCT g.source_key, gs.status
+        FROM gems g
+        JOIN gem_status gs ON g.id = gs.gem_id
+        WHERE g.source_key IN (${inList})
+          AND gs.run_id != ${sq(runId)}
+          AND gs.status IN ('shortlist', 'approved');
+      `);
+      // For a given source_key, "approved" wins over "shortlist" when both
+      // exist — approved is the stronger signal of prior agreement.
+      const verdictBySk = new Map();
+      for (const row of rows) {
+        const prev = verdictBySk.get(row.source_key);
+        if (row.status === 'approved' || !prev) verdictBySk.set(row.source_key, row.status);
+      }
+      let approved = 0;
+      let shortlisted = 0;
+      for (const v of verdictBySk.values()) {
+        if (v === 'approved') approved += 1;
+        else if (v === 'shortlist') shortlisted += 1;
+      }
+      const dup = approved + shortlisted;
+      const fresh = Math.max(0, total - dup);
+      insights.push({
+        kind: 'duplicate',
+        total,
+        prior_approved: approved,
+        prior_shortlist: shortlisted,
+        new_count: fresh,
+      });
+    }
+  } catch (e) {
+    console.error('closer-insights duplicate calc error:', e.message);
+  }
+
+  // ── 2. cost-vs-comparable ──
+  // This run's cost is in run_usage; the comparable set is finished runs
+  // on the same backend, excluding this run, with a positive cost row.
+  // Median over the comparable set keeps the insight robust to outliers.
+  try {
+    const runRow = dbQuery(
+      `SELECT u.total_cost_usd, COALESCE(r.backend, 'claude') AS backend
+       FROM run_usage u
+       LEFT JOIN runs r ON r.id = u.run_id
+       WHERE u.run_id = ${sq(runId)};`,
+    )[0];
+    const thisCost = Number(runRow?.total_cost_usd);
+    const backend = runRow?.backend || null;
+    if (Number.isFinite(thisCost) && thisCost > 0 && backend) {
+      const peerRows = dbQuery(`
+        SELECT u.total_cost_usd
+        FROM run_usage u
+        LEFT JOIN runs r ON r.id = u.run_id
+        WHERE u.run_id != ${sq(runId)}
+          AND COALESCE(r.backend, 'claude') = ${sq(backend)}
+          AND u.total_cost_usd IS NOT NULL AND u.total_cost_usd > 0;
+      `);
+      const peers = peerRows
+        .map((r) => Number(r.total_cost_usd))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b);
+      if (peers.length > 0) {
+        const mid = peers.length === 1
+          ? peers[0]
+          : (peers.length % 2
+              ? peers[(peers.length - 1) / 2]
+              : (peers[peers.length / 2 - 1] + peers[peers.length / 2]) / 2);
+        insights.push({
+          kind: 'cost',
+          this_run_usd: thisCost,
+          median_usd: mid,
+          sample_n: peers.length,
+          backend,
+        });
+      }
+    }
+  } catch (e) {
+    console.error('closer-insights cost calc error:', e.message);
+  }
+
+  // ── 3. scout-missed-coverage ──
+  // manifest.queries[].promotions counts how many of that scout's
+  // candidates were promoted into the manifest. A zero means the scout
+  // returned nothing useful. We surface up to two — the first is the
+  // headline, a second optional one keeps the closer compact (the
+  // brief caps at 3 insights total; this entry is itself one of the 3).
+  try {
+    const queries = manifest.queries || [];
+    if (queries.length > 0) {
+      const missed = queries
+        .filter((q) => q && q.scout_id && (Number(q.promotions) || 0) === 0)
+        .map((q) => ({
+          scout_id: q.scout_id,
+          query: q.query || null,
+          flavor: q.flavor || null,
+          profile: q.profile || null,
+        }));
+      // Only surface the insight when at least one scout missed; an
+      // empty array is more cognitive load than signal.
+      if (missed.length > 0) {
+        insights.push({
+          kind: 'missed_coverage',
+          scouts: missed.slice(0, 4),
+          total_scouts: queries.length,
+          missed_count: missed.length,
+        });
+      }
+    }
+  } catch (e) {
+    console.error('closer-insights missed-coverage calc error:', e.message);
+  }
+
+  // Cap at 3 — the closer is a glance surface, not a dashboard. The
+  // ordering above matches the Phase 3 lock so the most cognitively
+  // valuable insight lands first.
+  const payload = { runId, ready: true, insights: insights.slice(0, 3) };
+  CLOSER_INSIGHTS_CACHE.set(runId, { ts: Date.now(), payload });
+  return payload;
+}
+
 // Step 2.1 — proactive GitHub rate-limit poll. Shells out to `gh api
 // rate_limit` and caches the result for 30s so a chatty panel doesn't
 // fork the CLI for every status repaint. Returns the standard payload
@@ -3859,6 +4029,17 @@ const server = http.createServer(async (req, res) => {
     if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/synthesis$/))) {
       const text = await safeRead(path.join(DIGEST, m[1], 'synthesis.md'));
       return send(res, text ? 200 : 404, text || 'No synthesis for this run.', 'text/markdown; charset=utf-8');
+    }
+    if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/closer-insights$/)) && req.method === 'GET') {
+      // Step 3.2 — learning-artifact payload for the closer card on
+      // completed runs. Returns up to 3 insights (duplicate, cost,
+      // missed-coverage). Per-run cache lives inside getCloserInsights.
+      try {
+        const payload = await getCloserInsights(m[1]);
+        return send(res, 200, payload || { runId: m[1], ready: false, insights: [] });
+      } catch (e) {
+        return send(res, 500, { error: e.message });
+      }
     }
     if ((m = u.pathname.match(/^\/api\/runs\/([^/]+)\/log$/))) {
       const text = await safeRead(path.join(DIGEST, m[1], 'run.log'));

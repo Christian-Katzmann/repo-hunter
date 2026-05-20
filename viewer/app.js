@@ -2543,6 +2543,16 @@ function emptyPanelState() {
     noteworthySeenCandidates: 0,
     noteworthySeenErrors: 0,
     noteworthyLastStatus: null,
+    // ─── Session 4 / Step 3.2 — closer learning artifact ─────────────
+    //
+    // Learning insights for the closer card on completed runs. The
+    // payload comes from /api/runs/:id/closer-insights (cached per-run
+    // server-side; fetched once per panel session). closerInsightsState
+    // is 'idle' | 'loading' | 'loaded' | 'failed' — a re-render-driven
+    // skeleton stays on screen while loading, and a failed fetch hides
+    // the section rather than dead-ending the card.
+    closerInsights: null,
+    closerInsightsState: 'idle',
   };
 }
 
@@ -6662,10 +6672,191 @@ function cancelStopUndo(backend, { skipCleanup = false } = {}) {
   delete stopUndoTimers[backend];
 }
 
+// ─── closer card helpers — diagnostic + learning (Step 3.2) ───────
+//
+// Diagnostic recovery: when a run errors, the closer should not say "Hunt
+// errored" and stop there. It should say WHY, in the same English the
+// error tray uses (translateError is the single source of truth). We
+// pick the most recent tray-class error as the headline; if the tray
+// is empty (errored without a stderr/stderr-like notice we matched on),
+// we fall back to a generic "Hunt errored" block that still names what
+// happened and suggests the obvious next move.
+function pickDiagnosticEntry(backend) {
+  const st = runPanelState[backend];
+  if (!st) return null;
+  // st.errors holds matched entries (sig + title/what/cause/impact/next).
+  // The tray pushes in arrival order; the latest matched error is the
+  // closest match to the actual failure that ended the run.
+  const matched = (st.errors || []).slice().reverse();
+  if (matched.length > 0) {
+    const top = matched[0];
+    return {
+      sig: top.sig,
+      raw: top.raw || '',
+      title: top.title,
+      what: top.what,
+      cause: top.cause,
+      impact: top.impact,
+      next: top.next,
+    };
+  }
+  return null;
+}
+
+function renderCloserDiagnosticHTML(backend) {
+  const st = runPanelState[backend];
+  if (!st) return '';
+  const entry = pickDiagnosticEntry(backend);
+  if (entry) {
+    const next = entry.next || '';
+    const rows = [
+      entry.what  ? `<div class="closer-diagnostic-row"><span class="closer-diagnostic-label">what</span><span>${escapeHtml(entry.what)}</span></div>`  : '',
+      entry.cause ? `<div class="closer-diagnostic-row"><span class="closer-diagnostic-label">cause</span><span>${escapeHtml(entry.cause)}</span></div>` : '',
+      entry.impact? `<div class="closer-diagnostic-row"><span class="closer-diagnostic-label">impact</span><span>${escapeHtml(entry.impact)}</span></div>`: '',
+    ].filter(Boolean).join('');
+    const nextBtn = next
+      ? `<button type="button" class="cta closer-diagnostic-copy" data-next="${escapeHtml(next)}">${escapeHtml(next)}</button>`
+      : '';
+    return `
+      <div class="closer-diagnostic">
+        <div class="closer-diagnostic-headline">${escapeHtml(entry.title || 'Run errored')}</div>
+        ${rows ? `<div class="closer-diagnostic-body">${rows}</div>` : ''}
+        ${nextBtn ? `<div class="closer-diagnostic-next">${nextBtn}</div>` : ''}
+      </div>
+    `;
+  }
+  // Fallback — errored without a tray match. The user still needs to
+  // know what happened in human terms; "view run log" + "start new hunt"
+  // live in the action row below so the body is just orientation.
+  return `
+    <div class="closer-diagnostic">
+      <div class="closer-diagnostic-headline">Run ended with an error</div>
+      <div class="closer-diagnostic-body">
+        <div class="closer-diagnostic-row">
+          <span class="closer-diagnostic-label">what</span>
+          <span>The orchestrator exited before the run completed normally. Saved findings on disk are still readable.</span>
+        </div>
+        <div class="closer-diagnostic-row">
+          <span class="closer-diagnostic-label">next</span>
+          <span>Open the run log to see the tail, then start a fresh hunt or retry the same topic.</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// Learning artifact — renders up to 3 insights from the cached payload.
+// The render is intentionally tolerant: any missing field or empty
+// payload yields a graceful skeleton (loading) or an empty block
+// (loaded but no data), never a half-rendered insight card.
+function renderCloserLearningHTML(backend) {
+  const st = runPanelState[backend];
+  if (!st) return '';
+  if (st.closerInsightsState === 'failed') return '';
+  if (st.closerInsightsState !== 'loaded') {
+    return `
+      <div class="closer-learning" data-state="loading">
+        <div class="closer-learning-skeleton">Reading what this hunt taught you…</div>
+      </div>
+    `;
+  }
+  const insights = st.closerInsights?.insights || [];
+  if (insights.length === 0) {
+    return ''; // empty is honest — don't fake a section with nothing in it
+  }
+  const items = insights.slice(0, 3).map((ins) => {
+    if (ins.kind === 'duplicate') {
+      const total = Number(ins.total) || 0;
+      const dup   = (Number(ins.prior_approved) || 0) + (Number(ins.prior_shortlist) || 0);
+      const fresh = Math.max(0, Number(ins.new_count) || 0);
+      if (total <= 0) return '';
+      const headline = `${dup} of ${total} finds already in your shortlist`;
+      const sub = `${fresh} new · ${ins.prior_approved || 0} previously approved`;
+      const tone = fresh === 0 ? 'neutral' : (fresh >= Math.ceil(total / 2) ? 'positive' : 'mixed');
+      return `
+        <div class="closer-insight" data-kind="duplicate" data-tone="${tone}">
+          <div class="closer-insight-headline">${escapeHtml(headline)}</div>
+          <div class="closer-insight-sub">${escapeHtml(sub)}</div>
+        </div>
+      `;
+    }
+    if (ins.kind === 'cost') {
+      const thisRun = Number(ins.this_run_usd);
+      const median  = Number(ins.median_usd);
+      const n       = Number(ins.sample_n) || 0;
+      if (!Number.isFinite(thisRun) || !Number.isFinite(median) || median <= 0 || n <= 0) return '';
+      const ratio = thisRun / median;
+      const tone = ratio >= 1.7 ? 'high' : ratio <= 0.6 ? 'low' : 'neutral';
+      const headline = `$${thisRun.toFixed(2)} vs $${median.toFixed(2)} median`;
+      const sub = `across ${n} similar ${ins.backend || ''} run${n === 1 ? '' : 's'}`.trim();
+      const note = ratio >= 1.7
+        ? 'This hunt cost noticeably more than the typical comparable — tighten the prompt or depth before the next run.'
+        : ratio <= 0.6
+          ? 'This hunt was unusually cheap — note what worked for next time.'
+          : '';
+      return `
+        <div class="closer-insight" data-kind="cost" data-tone="${tone}">
+          <div class="closer-insight-headline">${escapeHtml(headline)}</div>
+          <div class="closer-insight-sub">${escapeHtml(sub)}</div>
+          ${note ? `<div class="closer-insight-note">${escapeHtml(note)}</div>` : ''}
+        </div>
+      `;
+    }
+    if (ins.kind === 'missed_coverage') {
+      const scouts = ins.scouts || [];
+      if (scouts.length === 0) return '';
+      const first = scouts[0];
+      const more  = scouts.length > 1 ? ` (+${scouts.length - 1} other${scouts.length - 1 === 1 ? '' : 's'})` : '';
+      const label = first.scout_id || first.profile || 'scout';
+      const queryHint = first.query ? ` · ${first.query}` : '';
+      const headline = `Scout \`${label}\` returned zero finds${more}`;
+      const sub = `Broaden the topic or drop the scout next time.${queryHint}`;
+      return `
+        <div class="closer-insight" data-kind="missed-coverage" data-tone="mixed">
+          <div class="closer-insight-headline">${escapeHtml(headline)}</div>
+          <div class="closer-insight-sub">${escapeHtml(sub)}</div>
+        </div>
+      `;
+    }
+    return '';
+  }).filter(Boolean);
+  if (items.length === 0) return '';
+  return `
+    <div class="closer-learning" data-state="loaded">
+      <div class="closer-learning-label">What this hunt taught you</div>
+      ${items.join('')}
+    </div>
+  `;
+}
+
+async function fetchCloserInsights(backend, runId) {
+  try {
+    const data = await api(`/api/runs/${encodeURIComponent(runId)}/closer-insights`);
+    const st = runPanelState[backend];
+    if (!st || st.runId !== runId) return; // panel moved on; drop the result
+    st.closerInsights = data || { runId, ready: false, insights: [] };
+    st.closerInsightsState = 'loaded';
+    renderCloserCard(backend);
+  } catch (e) {
+    const st = runPanelState[backend];
+    if (st) st.closerInsightsState = 'failed';
+    console.warn('closer-insights fetch failed:', e?.message || e);
+  }
+}
+
 // ─── closer card (post-completion, in-panel) ────────────
 //
 // Renders inside the panel after the run finishes. Drawn from canonical
 // sources (manifest + run_usage), not log heuristics. Stays until dismissed.
+//
+// Step 3.2 — two new modes layered on the base card:
+//   * Diagnostic recovery (status === 'errored'). Surfaces the top
+//     error from the run's tray (or a generic fallback) with the
+//     catalog's title/what/cause/impact/next text, lifted from the
+//     ERROR_TRANSLATIONS dictionary the tray already uses.
+//   * Learning artifact (status === 'completed'). Up to 3 inline
+//     insights fetched from /api/runs/:id/closer-insights in the order
+//     locked in the Step 3.1 grill (duplicate → cost → missed coverage).
 function renderCloserCard(backend) {
   const st = runPanelState[backend];
   const els = runPanelEls[backend];
@@ -6708,10 +6899,15 @@ function renderCloserCard(backend) {
       })()
     : '';
 
+  const diagnosticHTML = (status === 'errored') ? renderCloserDiagnosticHTML(backend) : '';
+  const learningHTML   = (status === 'completed') ? renderCloserLearningHTML(backend) : '';
+
   els.closer.innerHTML = `
     <div class="closer-title" data-status="${status}">${escapeHtml(title)}</div>
     <div class="closer-stats">${stats.join('')}</div>
     ${capStoppedExplain}
+    ${diagnosticHTML}
+    ${learningHTML}
     <div class="closer-actions">
       ${status === 'paused'
         ? `<button type="button" class="cta closer-resume">resume</button>`
@@ -6723,10 +6919,45 @@ function renderCloserCard(backend) {
         ? `<button type="button" class="ghost closer-shortlist">view shortlist</button>
            <button type="button" class="ghost closer-followup">start follow-up</button>`
         : ''}
+      ${status === 'errored'
+        ? `<button type="button" class="ghost closer-view-log">view run log</button>
+           <button type="button" class="ghost closer-retry">start new hunt</button>`
+        : ''}
       <button type="button" class="ghost closer-dismiss">dismiss</button>
     </div>
   `;
   els.closer.hidden = false;
+
+  // Diagnostic action hooks (errored status). "view run log" opens the
+  // raw text endpoint in a new tab so the user can scroll for context
+  // beyond the matched tail; "start new hunt" re-opens the modal with
+  // the prior topic, mirroring the completed-case "start follow-up".
+  if (status === 'errored') {
+    els.closer.querySelector('.closer-view-log')?.addEventListener('click', () => {
+      if (!st.runId) return;
+      window.open(`/api/runs/${encodeURIComponent(st.runId)}/log`, '_blank', 'noopener');
+    });
+    els.closer.querySelector('.closer-retry')?.addEventListener('click', () => {
+      openModal();
+      const topic = $('#topic');
+      if (topic) topic.value = st.config?.topic || '';
+    });
+    els.closer.querySelector('.closer-diagnostic-copy')?.addEventListener('click', (e) => {
+      const text = e.currentTarget.dataset.next || '';
+      if (text) copyToClipboard(text);
+      const old = e.currentTarget.textContent;
+      e.currentTarget.textContent = 'copied';
+      setTimeout(() => { e.currentTarget.textContent = old; }, 1200);
+    });
+  }
+
+  // Learning artifact — lazily fetch the insights payload the first time
+  // a completed-run card renders. The fetch is fire-and-forget; when it
+  // lands we re-render the card so the skeleton swaps in for real data.
+  if (status === 'completed' && st.closerInsightsState === 'idle' && st.runId) {
+    st.closerInsightsState = 'loading';
+    fetchCloserInsights(backend, st.runId);
+  }
   els.closer.querySelector('.closer-dismiss')?.addEventListener('click', () => {
     st.closerDismissed = true;
     els.closer.hidden = true;

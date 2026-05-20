@@ -2281,6 +2281,117 @@ body[data-notepad="off"] #notepad { display: none; }
   padding: 8px 10px;
 }
 
+/* Step 3.2 — diagnostic recovery card on errored runs. Reuses the
+ * vocabulary the tray emits (title/what/cause/impact/next) but in a
+ * compact card form, with the "next" step promoted into a tappable
+ * button (copies to clipboard rather than executing — the next step
+ * is usually a shell command the user runs in their own terminal). */
+.closer-diagnostic {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: rgba(196, 96, 96, 0.08);
+  border: 1px solid rgba(196, 96, 96, 0.28);
+  border-radius: 4px;
+}
+.closer-diagnostic-headline {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--drop, #c46060);
+}
+.closer-diagnostic-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.closer-diagnostic-row {
+  display: grid;
+  grid-template-columns: 56px 1fr;
+  gap: 8px;
+  align-items: baseline;
+}
+.closer-diagnostic-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.closer-diagnostic-next {
+  display: flex;
+  gap: 8px;
+}
+.closer-diagnostic-copy {
+  font-family: var(--sans);
+  font-size: 12px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.4;
+}
+
+/* Step 3.2 — learning artifact section on completed runs. Up to 3
+ * stacked cards, each terse: one headline, one subline, one optional
+ * note. Tone is data-driven (positive/mixed/high/low) so the reader
+ * can scan colors before reading words. */
+.closer-learning {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel-1, var(--panel-2));
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+}
+.closer-learning-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.closer-learning-skeleton {
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--muted);
+  font-style: italic;
+}
+.closer-insight {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 3px;
+}
+.closer-insight[data-tone="positive"] { border-left-color: var(--keep, #7fb39e); }
+.closer-insight[data-tone="mixed"]    { border-left-color: var(--distill, #d0a45c); }
+.closer-insight[data-tone="high"]     { border-left-color: var(--drop, #c46060); }
+.closer-insight[data-tone="low"]      { border-left-color: var(--keep, #7fb39e); }
+.closer-insight-headline {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+.closer-insight-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.closer-insight-note {
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
 /* ─── stop-with-consequences confirm ─────────────────── */
 /*
  * Replaces window.confirm() with a small inline dialog inside the panel.
