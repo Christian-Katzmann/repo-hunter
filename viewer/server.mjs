@@ -8,6 +8,7 @@
 //   GET  /api/runs/:ts/gems/:id          → { meta, content, notes, status? } for one gem
 //   GET  /api/runs/:ts/synthesis         → synthesis.md text
 //   POST /api/runs/new                   → kick off a new hunt run (rejects same-backend conflict with 409)
+//   POST /api/runs/rehearse              → projection + risk-flag preview for a not-yet-launched hunt (Step 3.5)
 //   GET  /api/runs/current               → { runs: { claude: …|null, codex: …|null } } — per-backend run state
 //   GET  /api/runs/stream                → SSE: live log lines (each event tagged with `backend`)
 //   DELETE /api/runs/current?backend=…   → cancel that backend's run (omit ?backend= to cancel the first running)
@@ -2061,6 +2062,368 @@ function getRunEtaPercentiles({ backend, depth: _depth } = {}) {
   };
 }
 
+// Step 3.5 — cost percentiles from finished runs, filtered by backend.
+// Mirrors getRunEtaPercentiles' shape so the rehearsal modal can show
+// "$1.40–$3.20 across 11 prior runs" before the user commits to a launch.
+// Same caveat: depth isn't yet a first-class column on `runs`, so the
+// filter is backend-only until that schema lift happens.
+function getRunCostPercentiles({ backend } = {}) {
+  const safeBackend = String(backend || '').toLowerCase();
+  if (safeBackend && !['claude', 'codex'].includes(safeBackend)) {
+    return { backend: safeBackend, sample_n: 0, p25_usd: null, p75_usd: null, median_usd: null };
+  }
+  const where = safeBackend ? `WHERE COALESCE(r.backend, 'claude') = ${sq(safeBackend)}` : '';
+  const rows = dbQuery(
+    `SELECT u.total_cost_usd FROM run_usage u
+     LEFT JOIN runs r ON r.id = u.run_id
+     ${where}
+     ${where ? 'AND' : 'WHERE'} u.total_cost_usd IS NOT NULL AND u.total_cost_usd > 0;`,
+  );
+  const costs = rows
+    .map((r) => Number(r.total_cost_usd))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  const n = costs.length;
+  if (n === 0) {
+    return { backend: safeBackend, sample_n: 0, p25_usd: null, p75_usd: null, median_usd: null };
+  }
+  const percentile = (sorted, p) => {
+    if (sorted.length === 1) return sorted[0];
+    const idx = (sorted.length - 1) * p;
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    const frac = idx - lo;
+    return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+  };
+  return {
+    backend: safeBackend,
+    sample_n: n,
+    p25_usd: percentile(costs, 0.25),
+    p75_usd: percentile(costs, 0.75),
+    median_usd: percentile(costs, 0.5),
+  };
+}
+
+// Step 3.5 — rehearsal endpoint helpers.
+//
+// `gh auth status` is the one risk that the modal cannot self-amend
+// (clicking "rehearse" doesn't get the user a logged-in shell), so we
+// hard-block on it and surface the path-out command verbatim. Cached
+// briefly so consecutive rehearsals don't fork `gh` over and over.
+let ghAuthCache = null;
+const GH_AUTH_CACHE_MS = 30_000;
+async function checkGhAuth() {
+  const now = Date.now();
+  if (ghAuthCache && now - ghAuthCache.checkedAt < GH_AUTH_CACHE_MS) {
+    return ghAuthCache;
+  }
+  const result = await new Promise((resolve) => {
+    let stderr = '';
+    let stdout = '';
+    let child;
+    try {
+      child = spawn('gh', ['auth', 'status'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      resolve({ ok: false, missingBinary: true, message: err.message });
+      return;
+    }
+    child.stdout.on('data', (b) => (stdout += b.toString('utf-8')));
+    child.stderr.on('data', (b) => (stderr += b.toString('utf-8')));
+    child.on('error', (err) => {
+      // ENOENT here means `gh` itself is not on PATH.
+      resolve({ ok: false, missingBinary: true, message: err.message });
+    });
+    child.on('close', (code) => {
+      // `gh auth status` writes its account summary to stderr on success.
+      const text = (stderr || stdout || '').trim();
+      resolve({ ok: code === 0, missingBinary: false, message: text });
+    });
+  });
+  ghAuthCache = { ...result, checkedAt: now };
+  return ghAuthCache;
+}
+
+// Check whether the orchestrator binary the launcher needs is reachable
+// from this process. Claude needs `claude` on PATH; Codex resolves through
+// the same resolveCodexCommand() the real launch path uses.
+function checkOrchestratorBinary(backend) {
+  if (backend === 'claude') {
+    try {
+      const found = execSync('command -v claude', { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (found) return { ok: true, path: found };
+    } catch {}
+    return { ok: false, path: null };
+  }
+  if (backend === 'codex') {
+    const resolved = resolveCodexCommand();
+    try {
+      const found = execSync(`command -v ${JSON.stringify(resolved)}`, {
+        encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (found) return { ok: true, path: found };
+    } catch {}
+    return { ok: false, path: resolved };
+  }
+  return { ok: false, path: null };
+}
+
+// Heuristic scout-count projection. Mirrors the orchestrator's wave
+// scheduling — quick is one wave, standard adds refined+walkers, deep
+// adds wave3 — without actually parsing the template. Used by the
+// rehearsal modal so the user sees roughly how many seats the run will
+// burn before launching.
+function projectScoutCount(depth) {
+  if (depth === 'quick')    return { low: 2, high: 4 };
+  if (depth === 'deep')     return { low: 8, high: 14 };
+  return { low: 4, high: 8 };  // standard
+}
+
+// Build the full pre-flight projection for a not-yet-launched hunt.
+// Reads the same body shape /api/runs/new accepts, runs the body through
+// the resolvers (so the projection matches what the launcher *would*
+// actually do), and assembles a risk list using the existing error
+// catalog's vocabulary — soft-warn on anything the user can fix inside
+// the modal; hard-block only on things they can't.
+async function getRehearsalProjection(body) {
+  const safeBackend = VALID_BACKENDS.has(body.backend) ? body.backend : null;
+  if (!safeBackend) {
+    throw new Error('backend required: choose claude or codex');
+  }
+
+  let safeTopic = (body.topic || '').trim() || 'skills-hunt';
+  // Mirror startRun's BACKEND= prefix strip — the rehearsed projection
+  // should reflect what the launcher will see, not the raw text.
+  let searchBackend = '';
+  const backendPrefix = /^BACKEND=(web|github|hybrid)\s*:\s*/i.exec(safeTopic);
+  if (backendPrefix) {
+    searchBackend = backendPrefix[1].toLowerCase();
+    safeTopic = safeTopic.slice(backendPrefix[0].length).trim() || 'skills-hunt';
+  }
+  const safeDepth  = ['quick', 'standard', 'deep'].includes(body.depth)   ? body.depth   : 'standard';
+  const safePreset = ['light', 'balanced', 'heavy'].includes(body.preset) ? body.preset  : 'balanced';
+
+  // Validate the model trio against MODEL_OPTIONS + ROLE_OPTIONS. If the
+  // user's persisted trio contains a stale ID, the launcher silently
+  // falls back to the preset default — rehearsal makes that visible.
+  const rawModels = body.models || {};
+  const resolvedModels = resolveRoleModels(safeBackend, safePreset, rawModels);
+  const allowed = ROLE_OPTIONS[safeBackend] || {};
+  const retiredRoleIds = [];
+  for (const role of ['orchestrator', 'scouts', 'synthesis']) {
+    const want = rawModels[role];
+    if (want && (!MODEL_OPTIONS[want] || !(allowed[role] || []).includes(want))) {
+      retiredRoleIds.push({ role, requested: want, resolved: resolvedModels[role] });
+    }
+  }
+
+  // Soft cap normalization — same logic as startRun, lighter-touch (no
+  // hard-cap snap-down; rehearsal can surface the relationship to the
+  // user instead of silently snapping).
+  let requestedCostCap = null;
+  if (body.costCapUsd != null && body.costCapUsd !== '') {
+    const n = Number(body.costCapUsd);
+    if (Number.isFinite(n) && n > 0) requestedCostCap = n;
+  }
+
+  // Phase shape comes straight from the live phaseOrderForRun helper so
+  // ribbon and projection can't drift.
+  const phases = phaseOrderForRun({ depth: safeDepth }).map((name) => ({
+    name,
+    // Friendly display label. The ribbon already humanises these on the
+    // client side; we only need the canonical name to keep wire payload
+    // small. The label slot is for surfaces that render the projection
+    // outside the ribbon (e.g. plain text in tooltips).
+    label: name.replace(/_/g, ' '),
+  }));
+
+  const eta = getRunEtaPercentiles({ backend: safeBackend, depth: safeDepth });
+  const cost = getRunCostPercentiles({ backend: safeBackend });
+  const scoutCount = projectScoutCount(safeDepth);
+
+  const risks = [];
+
+  // ── HARD BLOCKS ──
+  // gh auth missing — `gh` is required by the GitHub search path even
+  // when a web backend is later picked, because the orchestrator may
+  // shell out for repo metadata. Block early; surface the path-out.
+  const gh = await checkGhAuth();
+  if (!gh.ok) {
+    risks.push({
+      id: 'gh-auth-missing',
+      severity: 'block',
+      catalogKey: 'gh-auth',
+      title: gh.missingBinary ? 'GitHub CLI not found' : 'GitHub authentication missing',
+      message: gh.missingBinary
+        ? 'The `gh` CLI is not on PATH. Repo Hunter cannot search without it.'
+        : 'Repo Hunter cannot authenticate with GitHub. Sign in with `gh auth login`, then re-rehearse.',
+      pathOut: gh.missingBinary
+        ? { label: 'Install gh: brew install gh', command: 'brew install gh' }
+        : { label: 'Run `gh auth login` in a terminal', command: 'gh auth login' },
+    });
+  }
+
+  // Orchestrator binary missing — without this the spawn() in startRun
+  // throws ENOENT and the user sees a generic "Could not start hunt".
+  // Catch it earlier so the rehearsal can point at the missing binary.
+  const orch = checkOrchestratorBinary(safeBackend);
+  if (!orch.ok) {
+    const cmd = safeBackend === 'claude' ? 'claude' : (orch.path || 'codex');
+    risks.push({
+      id: 'orchestrator-binary-missing',
+      severity: 'block',
+      catalogKey: null,
+      title: `${safeBackend} CLI not found`,
+      message: `\`${cmd}\` is not on PATH for the viewer process. The hunt cannot launch without it.`,
+      pathOut: safeBackend === 'claude'
+        ? { label: 'Install Claude Code', command: 'See https://docs.anthropic.com/claude/docs/claude-code' }
+        : { label: 'Install Codex CLI', command: 'See https://github.com/openai/codex' },
+    });
+  }
+
+  // Another run already on this backend — startRun returns 409 in that
+  // case, so a launch attempt would fail. The user cannot launch from
+  // inside the modal until the current one finishes; this is a block,
+  // and the path-out is "wait or stop the other run."
+  if (activeRuns.has(safeBackend)) {
+    risks.push({
+      id: 'backend-busy',
+      severity: 'block',
+      catalogKey: null,
+      title: `A ${safeBackend} hunt is already in progress`,
+      message: `Only one hunt per backend can run at a time. Stop the running one before launching another, or pick the other backend.`,
+      pathOut: null,
+    });
+  }
+
+  // ── SOFT WARNS ──
+  // GH rate-limit close to cap. Same vocabulary the error catalog uses
+  // post-hoc; here we get there proactively.
+  try {
+    const rl = await getGithubRateLimit();
+    const search = rl?.search;
+    if (search && Number.isFinite(search.remaining)) {
+      const headroom = Number(search.remaining);
+      if (headroom <= 5) {
+        risks.push({
+          id: 'gh-rate-limit-exhausted',
+          severity: 'warn',
+          catalogKey: 'gh-rate-limit',
+          title: 'GitHub search budget nearly empty',
+          message: `Only ${headroom} GitHub searches left before the next reset. The hunt may stall mid-flight.`,
+          pathOut: null,
+        });
+      } else if (headroom <= 30) {
+        risks.push({
+          id: 'gh-rate-limit-low',
+          severity: 'warn',
+          catalogKey: 'gh-rate-limit',
+          title: 'GitHub search budget is low',
+          message: `${headroom} searches left. A ${safeDepth} hunt typically uses ${scoutCount.low}–${scoutCount.high * 4} searches.`,
+          pathOut: null,
+        });
+      }
+    }
+  } catch (e) {
+    // Rate-limit fetch is best-effort — don't fail the rehearsal because
+    // gh is briefly unhappy. The hard-block above already catches the
+    // "gh is broken" case.
+  }
+
+  // Retired / stale model in the picker — surface so the user sees
+  // *which* picked model fell back to the preset default instead of
+  // launching on the model they thought they picked.
+  if (retiredRoleIds.length > 0) {
+    const lines = retiredRoleIds
+      .map((r) => `${r.role}: ${r.requested} → ${r.resolved}`)
+      .join('; ');
+    risks.push({
+      id: 'model-fallback',
+      severity: 'warn',
+      catalogKey: null,
+      title: 'A picked model is no longer available',
+      message: `Your saved pick isn't in the current model registry. Repo Hunter will use the preset default instead — ${lines}.`,
+      pathOut: null,
+    });
+  }
+
+  // Cost-cap below the projected median — the run will likely auto-stop
+  // before completing. The user can amend the cap right in the modal.
+  if (requestedCostCap != null && cost.median_usd && requestedCostCap < cost.median_usd) {
+    risks.push({
+      id: 'cost-cap-tight',
+      severity: 'warn',
+      catalogKey: 'budget-cap',
+      title: 'Cost cap is below the typical run cost',
+      message: `You set $${requestedCostCap.toFixed(2)} but ${cost.sample_n} prior ${safeBackend} runs hit a median of $${cost.median_usd.toFixed(2)}. The hunt will likely auto-stop early.`,
+      pathOut: null,
+    });
+  }
+
+  // Scout-count vs query breadth heuristic. Very short topics (1–2
+  // tokens) on a deep hunt waste scout seats; long, dense topics on a
+  // quick hunt under-cover the surface area. The thresholds are
+  // intentionally generous so we don't nag for borderline cases.
+  const topicWords = safeTopic.split(/\s+/).filter(Boolean);
+  const isDefaultSkillsHunt = safeTopic === 'skills-hunt';
+  if (!isDefaultSkillsHunt) {
+    if (safeDepth === 'deep' && topicWords.length <= 2) {
+      risks.push({
+        id: 'scope-narrow-for-depth',
+        severity: 'warn',
+        catalogKey: null,
+        title: 'Topic looks narrow for a deep hunt',
+        message: `"${safeTopic}" is ${topicWords.length} word${topicWords.length === 1 ? '' : 's'}. A deep hunt schedules ${scoutCount.low}–${scoutCount.high} scouts — they may overlap on the same surface area.`,
+        pathOut: null,
+      });
+    }
+    if (safeDepth === 'quick' && topicWords.length >= 18) {
+      risks.push({
+        id: 'scope-broad-for-depth',
+        severity: 'warn',
+        catalogKey: null,
+        title: 'Topic looks broad for a quick hunt',
+        message: `"${safeTopic.slice(0, 60)}…" is a wide query. A quick hunt only runs ${scoutCount.low}–${scoutCount.high} scouts — consider standard or deep.`,
+        pathOut: null,
+      });
+    }
+  } else {
+    // Default skill hunt — surface that no specific topic was provided
+    // so the user can confirm they wanted the catch-all hunt path.
+    risks.push({
+      id: 'default-skill-hunt',
+      severity: 'warn',
+      catalogKey: null,
+      title: 'No topic provided — running the default skill hunt',
+      message: 'Repo Hunter will run its catch-all skill-discovery hunt. If you wanted to search a specific topic, fill in the topic field.',
+      pathOut: null,
+    });
+  }
+
+  const canLaunch = !risks.some((r) => r.severity === 'block');
+
+  return {
+    ok: true,
+    config: {
+      topic: safeTopic,
+      depth: safeDepth,
+      preset: safePreset,
+      backend: safeBackend,
+      models: resolvedModels,
+      searchBackend: searchBackend || null,
+      costCapUsd: requestedCostCap,
+    },
+    phases,
+    projections: {
+      eta,
+      cost,
+      scoutCount,
+    },
+    risks,
+    canLaunch,
+  };
+}
+
 // Step 3.2 — closer-card learning insights. Three post-run insights
 // computed from manifest.json + the runs/gems/gem_status/run_usage
 // tables. Locked priority (per Phase 3 locks in the campaign):
@@ -4015,6 +4378,21 @@ const server = http.createServer(async (req, res) => {
         // other failure is a 400 (bad input, missing CLI, etc.).
         const status = /already in progress/.test(e.message) ? 409 : 400;
         return send(res, status, { error: e.message });
+      }
+    }
+    if (u.pathname === '/api/runs/rehearse' && req.method === 'POST') {
+      // Step 3.5 — pre-flight rehearsal. Returns the same projection the
+      // launcher *would* run if /api/runs/new were called with this body,
+      // plus a list of soft warnings and hard blocks the user should see
+      // before spending money. Hard blocks are reserved for risks the
+      // user cannot fix from inside the modal (gh auth missing,
+      // orchestrator binary missing, backend busy).
+      try {
+        const body = await readJsonBody(req);
+        const projection = await getRehearsalProjection(body || {});
+        return send(res, 200, projection);
+      } catch (e) {
+        return send(res, 400, { error: e.message });
       }
     }
     if (u.pathname === '/api/runs/defaults' && req.method === 'GET') {

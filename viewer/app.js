@@ -2667,6 +2667,10 @@ function openModal() {
     const b = currentBackendInModal();
     applyBackendToPicker(b, loadPersistedPicker(b));
   }
+  // Step 3.5 — every open starts with the rehearsal section folded and
+  // any stale hard-block on the start button released. The user runs a
+  // fresh rehearsal per session; we never carry forward a verdict.
+  if (typeof resetRehearsal === 'function') resetRehearsal();
   setTimeout(() => topic?.focus(), 50);
 }
 function closeModal() {
@@ -3092,6 +3096,286 @@ $('#new-run-form').addEventListener('submit', async (e) => {
     submit.textContent = 'start hunt';
   }
 });
+
+// ─── Step 3.5 — pre-flight rehearsal ────────────────────────
+//
+// "Catch the bad call before spending money." Clicking the rehearse
+// button POSTs the current form values to /api/runs/rehearse and
+// renders the returned projection (phase ribbon shape, ETA/cost/scout
+// vitals, risk badges) inline below the form fields. Form state is
+// preserved so the user can amend and re-rehearse without losing
+// inputs. Hard blocks (gh auth missing, orchestrator binary missing,
+// backend busy) disable the "start hunt" button; soft warns leave it
+// armed but visible. Re-armed every time the modal opens.
+const rehearseBtn = document.getElementById('new-run-rehearse');
+const rehearseSection = document.getElementById('rehearsal-section');
+const rehearseBody = document.getElementById('rehearsal-body');
+const rehearseLoading = document.getElementById('rehearsal-loading');
+const rehearseError = document.getElementById('rehearsal-error');
+const rehearseConfigEl = document.getElementById('rehearsal-config');
+const rehearsePhasesEl = document.getElementById('rehearsal-phases');
+const rehearseRisksEl = document.getElementById('rehearsal-risks');
+const rehearseEtaEl   = document.getElementById('rehearsal-vital-eta');
+const rehearseCostEl  = document.getElementById('rehearsal-vital-cost');
+const rehearseScoutsEl = document.getElementById('rehearsal-vital-scouts');
+const startHuntBtn = document.getElementById('new-run-submit');
+
+function resetRehearsal() {
+  if (!rehearseSection) return;
+  rehearseSection.hidden = true;
+  if (rehearseBody) rehearseBody.hidden = true;
+  if (rehearseLoading) rehearseLoading.hidden = true;
+  if (rehearseError) {
+    rehearseError.hidden = true;
+    rehearseError.textContent = '';
+  }
+  // Re-arm the start button — a stale block from a previous rehearsal
+  // should never carry forward into a clean modal open.
+  if (startHuntBtn) {
+    startHuntBtn.disabled = false;
+    startHuntBtn.removeAttribute('data-rehearsal-blocked');
+    startHuntBtn.removeAttribute('title');
+  }
+}
+
+// Friendly ms → "5 min" / "4–11 min" / "12s" formatting. Shows a single
+// number when the percentile range is a degenerate single sample; a
+// "low–high" range when there's a real spread.
+function formatEtaRange(stats) {
+  if (!stats || !stats.sample_n) return null;
+  const toMin = (ms) => ms / 60_000;
+  const round = (n) => (n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
+  const lo = stats.p25_ms != null ? round(toMin(stats.p25_ms)) : null;
+  const hi = stats.p75_ms != null ? round(toMin(stats.p75_ms)) : null;
+  if (lo == null && hi == null) return null;
+  if (lo == null) return `~${hi} min`;
+  if (hi == null) return `~${lo} min`;
+  if (lo === hi) return `~${lo} min`;
+  return `${lo}–${hi} min`;
+}
+
+function formatCostRange(stats) {
+  if (!stats || !stats.sample_n) return null;
+  const round = (n) => Math.round(n * 100) / 100;
+  const lo = stats.p25_usd != null ? round(stats.p25_usd) : null;
+  const hi = stats.p75_usd != null ? round(stats.p75_usd) : null;
+  if (lo == null && hi == null) return null;
+  if (lo == null) return `~$${hi.toFixed(2)}`;
+  if (hi == null) return `~$${lo.toFixed(2)}`;
+  if (lo === hi) return `~$${lo.toFixed(2)}`;
+  return `$${lo.toFixed(2)}–$${hi.toFixed(2)}`;
+}
+
+function renderRehearsalVital(el, valueText, subText) {
+  if (!el) return;
+  const value = el.querySelector('.rehearsal-vital-value');
+  const sub   = el.querySelector('.rehearsal-vital-sub');
+  if (value) value.textContent = valueText || '—';
+  if (sub)   sub.textContent   = subText   || '';
+}
+
+function renderRehearsalPhases(phases) {
+  if (!rehearsePhasesEl) return;
+  rehearsePhasesEl.innerHTML = '';
+  if (!Array.isArray(phases) || phases.length === 0) {
+    rehearsePhasesEl.textContent = '—';
+    return;
+  }
+  for (const p of phases) {
+    const chip = document.createElement('span');
+    chip.className = 'rehearsal-phase';
+    chip.textContent = p.label || p.name || '?';
+    rehearsePhasesEl.appendChild(chip);
+  }
+}
+
+function renderRehearsalRisks(risks, canLaunch) {
+  if (!rehearseRisksEl) return;
+  rehearseRisksEl.innerHTML = '';
+  if (!Array.isArray(risks) || risks.length === 0) {
+    const ok = document.createElement('div');
+    ok.className = 'rehearsal-risk rehearsal-risk-ok';
+    ok.innerHTML = `
+      <span class="rehearsal-risk-glyph" aria-hidden="true">✓</span>
+      <div class="rehearsal-risk-body">
+        <div class="rehearsal-risk-title">No flagged risks</div>
+        <div class="rehearsal-risk-message">Pre-flight checks passed — safe to launch.</div>
+      </div>`;
+    rehearseRisksEl.appendChild(ok);
+    return;
+  }
+  for (const risk of risks) {
+    const row = document.createElement('div');
+    row.className = 'rehearsal-risk';
+    row.dataset.severity = risk.severity || 'warn';
+    if (risk.id) row.dataset.riskId = risk.id;
+    row.setAttribute('role', 'listitem');
+
+    const glyph = document.createElement('span');
+    glyph.className = 'rehearsal-risk-glyph';
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.textContent = risk.severity === 'block' ? '✕' : '!';
+    row.appendChild(glyph);
+
+    const body = document.createElement('div');
+    body.className = 'rehearsal-risk-body';
+
+    const title = document.createElement('div');
+    title.className = 'rehearsal-risk-title';
+    title.textContent = risk.title || (risk.severity === 'block' ? 'Launch blocked' : 'Pre-flight warning');
+    body.appendChild(title);
+
+    if (risk.message) {
+      const msg = document.createElement('div');
+      msg.className = 'rehearsal-risk-message';
+      msg.textContent = risk.message;
+      body.appendChild(msg);
+    }
+
+    // Path-out — a shell command the user can run to clear the risk.
+    // Even for hard blocks we render a copy affordance so the user can
+    // dispatch to a terminal without retyping. (The rehearsal does NOT
+    // execute the command — that's the user's job.)
+    if (risk.pathOut?.command) {
+      const path = document.createElement('div');
+      path.className = 'rehearsal-risk-path';
+      const label = document.createElement('span');
+      label.className = 'rehearsal-risk-path-label';
+      label.textContent = risk.pathOut.label || 'Try this:';
+      const code = document.createElement('code');
+      code.className = 'rehearsal-risk-path-code';
+      code.textContent = risk.pathOut.command;
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'ghost rehearsal-risk-copy';
+      copy.title = 'Copy command';
+      copy.textContent = 'copy';
+      copy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(risk.pathOut.command);
+          const original = copy.textContent;
+          copy.textContent = 'copied';
+          setTimeout(() => { copy.textContent = original; }, 1500);
+        } catch {}
+      });
+      path.appendChild(label);
+      path.appendChild(code);
+      path.appendChild(copy);
+      body.appendChild(path);
+    }
+
+    row.appendChild(body);
+    rehearseRisksEl.appendChild(row);
+  }
+
+  // Hard-block disables the start button. A subsequent rehearsal that
+  // comes back clean must re-enable it — resetRehearsal() handles that
+  // at modal-open time; here we just enforce the current verdict.
+  if (startHuntBtn) {
+    if (canLaunch === false) {
+      startHuntBtn.disabled = true;
+      startHuntBtn.dataset.rehearsalBlocked = 'true';
+      startHuntBtn.title = 'Pre-flight checks blocked this launch — resolve the issues above.';
+    } else {
+      startHuntBtn.disabled = false;
+      delete startHuntBtn.dataset.rehearsalBlocked;
+      startHuntBtn.removeAttribute('title');
+    }
+  }
+}
+
+function describeRehearsedConfig(cfg) {
+  if (!cfg) return '';
+  const parts = [];
+  parts.push(cfg.backend || 'unknown');
+  if (cfg.preset) parts.push(cfg.preset);
+  if (cfg.depth) parts.push(`${cfg.depth} depth`);
+  return parts.join(' · ');
+}
+
+async function runRehearsal() {
+  if (!rehearseSection || !rehearseBtn) return;
+  const topic   = $('#topic').value.trim();
+  const backend = modal.querySelector('input[name="backend"]:checked')?.value || 'codex';
+  const depth   = modal.querySelector('input[name="depth"]:checked')?.value;
+  const preset  = modal.querySelector('input[name="preset"]:checked')?.value;
+  const models  = readPickerTrio();
+  const capRaw  = $('#cost-cap')?.value?.trim();
+  const costCapUsd = capRaw ? Number(capRaw) : null;
+
+  rehearseSection.hidden = false;
+  if (rehearseBody) rehearseBody.hidden = true;
+  if (rehearseError) { rehearseError.hidden = true; rehearseError.textContent = ''; }
+  if (rehearseLoading) rehearseLoading.hidden = false;
+  rehearseBtn.disabled = true;
+  const originalLabel = rehearseBtn.textContent;
+  rehearseBtn.textContent = 'projecting…';
+
+  try {
+    const data = await api('/api/runs/rehearse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic, depth, preset, backend, models, costCapUsd }),
+    });
+    if (rehearseConfigEl) {
+      rehearseConfigEl.textContent = describeRehearsedConfig(data.config);
+    }
+    renderRehearsalPhases(data.phases);
+    const etaText  = formatEtaRange(data.projections?.eta);
+    const costText = formatCostRange(data.projections?.cost);
+    renderRehearsalVital(
+      rehearseEtaEl,
+      etaText || 'no history',
+      data.projections?.eta?.sample_n
+        ? `${data.projections.eta.sample_n} prior ${data.config.backend} run${data.projections.eta.sample_n === 1 ? '' : 's'}`
+        : 'no prior runs to compare',
+    );
+    renderRehearsalVital(
+      rehearseCostEl,
+      costText || 'no history',
+      data.projections?.cost?.sample_n
+        ? `median $${(data.projections.cost.median_usd || 0).toFixed(2)} · ${data.projections.cost.sample_n} prior`
+        : 'no prior runs to compare',
+    );
+    const sc = data.projections?.scoutCount;
+    renderRehearsalVital(
+      rehearseScoutsEl,
+      sc ? `${sc.low}–${sc.high}` : '—',
+      `projected for ${data.config.depth} depth`,
+    );
+    renderRehearsalRisks(data.risks, data.canLaunch);
+    if (rehearseBody) rehearseBody.hidden = false;
+  } catch (err) {
+    if (rehearseError) {
+      const what = err?.serverMessage || err?.message || 'Rehearsal failed.';
+      rehearseError.textContent = `Could not run rehearsal: ${what}`;
+      rehearseError.hidden = false;
+    }
+  } finally {
+    if (rehearseLoading) rehearseLoading.hidden = true;
+    rehearseBtn.disabled = false;
+    rehearseBtn.textContent = originalLabel;
+  }
+}
+
+if (rehearseBtn) {
+  rehearseBtn.addEventListener('click', runRehearsal);
+}
+
+// Any form change invalidates the rehearsal verdict — the user must
+// click "rehearse" again to refresh. Otherwise a hard block from a
+// stale projection would lock the start button indefinitely after the
+// user has already amended the underlying field. Listens on the form
+// so radios, selects, textarea, and the cost-cap input all funnel
+// through a single reset.
+const newRunForm = $('#new-run-form');
+if (newRunForm) {
+  const invalidate = () => {
+    if (rehearseSection && !rehearseSection.hidden) resetRehearsal();
+  };
+  newRunForm.addEventListener('input', invalidate);
+  newRunForm.addEventListener('change', invalidate);
+}
 
 // Layer + chip helpers — hoisted ABOVE the per-panel init loop so the
 // loop's synchronous calls into setLogLayer / readSavedLogLayer don't

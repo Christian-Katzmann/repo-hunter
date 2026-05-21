@@ -594,6 +594,48 @@
         <div class="run-safety-note">
           Viewer-launched hunts are capped at $10 and protected by the running-hunt quit dialog.
         </div>
+
+        <!--
+          Step 3.5 — pre-flight rehearsal section. Inline expansion of the
+          modal (form fields stay visible above; the user can amend any
+          field and re-rehearse without losing state). Hidden until the
+          user clicks "rehearse" in the footer. The phase ribbon, vital
+          projections, and risk list are populated from POST /api/runs/rehearse.
+        -->
+        <div id="rehearsal-section" class="rehearsal" hidden role="region" aria-label="Pre-flight rehearsal">
+          <div class="rehearsal-head">
+            <span class="rehearsal-label">pre-flight rehearsal</span>
+            <span class="rehearsal-sub" id="rehearsal-config"></span>
+          </div>
+          <div class="rehearsal-loading" id="rehearsal-loading" hidden>
+            Projecting…
+          </div>
+          <div class="rehearsal-body" id="rehearsal-body" hidden>
+            <div class="rehearsal-phases" role="group" aria-label="Projected phases">
+              <span class="rehearsal-phases-label">phases</span>
+              <div class="rehearsal-phase-row" id="rehearsal-phases"></div>
+            </div>
+            <div class="rehearsal-vitals" role="group" aria-label="Projected vitals">
+              <div class="rehearsal-vital" id="rehearsal-vital-eta">
+                <span class="rehearsal-vital-label">ETA</span>
+                <span class="rehearsal-vital-value">—</span>
+                <span class="rehearsal-vital-sub"></span>
+              </div>
+              <div class="rehearsal-vital" id="rehearsal-vital-cost">
+                <span class="rehearsal-vital-label">cost</span>
+                <span class="rehearsal-vital-value">—</span>
+                <span class="rehearsal-vital-sub"></span>
+              </div>
+              <div class="rehearsal-vital" id="rehearsal-vital-scouts">
+                <span class="rehearsal-vital-label">scouts</span>
+                <span class="rehearsal-vital-value">—</span>
+                <span class="rehearsal-vital-sub"></span>
+              </div>
+            </div>
+            <div class="rehearsal-risks" id="rehearsal-risks" role="list" aria-label="Pre-flight risks"></div>
+          </div>
+          <div class="rehearsal-error" id="rehearsal-error" hidden role="alert"></div>
+        </div>
       </div>
 
       <div class="modal-footer">
@@ -605,6 +647,15 @@
         <div id="new-run-notice" class="modal-notice" role="alert" hidden></div>
         <span class="spacer"></span>
         <button type="button" class="ghost modal-close">cancel</button>
+        <!--
+          Step 3.5 — pre-flight rehearsal. A 10-second projection of the
+          launch the user is about to commit to; flags risks before money
+          gets spent. Form state stays intact so the user can amend and
+          re-rehearse. Per the Phase 3 lock, this is inline expansion —
+          not a separate modal.
+        -->
+        <button type="button" class="ghost" id="new-run-rehearse"
+          title="Project this hunt before launching — see ETA, cost, scout count, and risks">rehearse</button>
         <button type="submit" id="new-run-submit" class="cta">start hunt</button>
       </div>
     </form>

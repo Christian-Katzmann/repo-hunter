@@ -78,7 +78,7 @@ Each step activates a skill or runs a command and pastes a short prompt. The pro
 - [x] Step 3.1 — Grill: lock learning-surface design before building
 - [x] Step 3.2 — Closer card upgrade: diagnostic recovery + learning artifact
 - [x] Step 3.3 — Log time-travel: timeline scrubber + since-this-point pin
-- [ ] Step 3.4 — Confidence-recolor: live chips reflect historical approval rate
+- [x] Step 3.4 — Confidence-recolor: live chips reflect historical approval rate
 - [ ] Step 3.5 — Pre-flight rehearsal mode
 - [ ] Final review
 
