@@ -15,6 +15,7 @@
 //   GET  /api/review-gems                → cross-run review inbox (untriaged + buckets)
 //   GET  /api/approved-gems              → cross-run aggregation of every approved gem (ideas mode)
 //   POST /api/gems/status                → { source_key, run_ts, status, note? } — set bucket
+//   GET  /api/scouts/approval-rates      → historical approval-rate map keyed by scout query (Step 3.4)
 //
 // Ideas-mode endpoints (sibling library to reuse-kit, app-native curation):
 //   GET    /api/ideas[?status=&mode=&project=&skill=&source_gem=]  → list ideas with their tags
@@ -624,6 +625,7 @@ function setGemStatus(sourceKey, runTs, status, note) {
        WHERE run_id = ${sq(runTs)}
          AND gem_id = (SELECT id FROM gems WHERE source_key = ${sq(sourceKey)});`
     );
+    invalidateScoutApprovalCache();
     return { source_key: sourceKey, run_ts: runTs, status: null };
   }
   if (!['shortlist', 'approved', 'rejected'].includes(status)) {
@@ -646,6 +648,7 @@ function setGemStatus(sourceKey, runTs, status, note) {
       changed_at = excluded.changed_at,
       note = excluded.note;
   `);
+  invalidateScoutApprovalCache();
   return { source_key: sourceKey, run_ts: runTs, status, changed_at: now };
 }
 
@@ -2226,6 +2229,168 @@ async function getCloserInsights(runId) {
   const payload = { runId, ready: true, insights: insights.slice(0, 3) };
   CLOSER_INSIGHTS_CACHE.set(runId, { ts: Date.now(), payload });
   return payload;
+}
+
+// Step 3.4 — scout × approval-rate aggregation.
+//
+// Live chips in the run panel currently colour themselves by raw
+// scout-emitted confidence. That number reflects what the scout *thought*
+// about a candidate, not whether Christian later approved it. This builds
+// the loop the other way: for each scout, count how many of its past
+// landings were approved vs rejected, and let the chip render reflect that
+// historical signal.
+//
+// Phase 3 lock (Step 3.1):
+//   - Identity: the scout is keyed by its `query` string (durable across
+//     runs); fall back to `scout_id` for legacy logs that don't carry a
+//     query in the candidate payload.
+//   - Threshold: N = 5 verdicts (approved + rejected). Below that the
+//     binary rate is too noisy — chip falls back to cold-start.
+//   - Ship `(scout, all-confidences)` first; per-confidence-bucket
+//     subdivision is the locked follow-up only if data density supports it.
+//
+// Source data: walk every `digest/runs/<runId>/run.log` and parse
+// candidate events. Each event tells us `(scout_key, run_id, source_key)`.
+// Join against `gem_status` for the verdict (approved | rejected |
+// shortlist | null). Aggregate per scout_key.
+//
+// Cache: 5-minute TTL in-process. Invalidated immediately when
+// `setGemStatus` writes — that's the only operation that changes the
+// numerator/denominator from the viewer side.
+const SCOUT_APPROVAL_CACHE_MS = 5 * 60_000;
+const SCOUT_APPROVAL_THRESHOLD = 5;
+let scoutApprovalCache = null;
+let scoutApprovalInFlight = null;
+
+function invalidateScoutApprovalCache() {
+  scoutApprovalCache = null;
+}
+
+function normalizeScoutKey(payload) {
+  // Query is the durable identifier — "site:borger.dk form" means the
+  // same intent in every run. scout_id ("wave1-1") only carries identity
+  // within a single run, so it's the legacy fallback. Trim+collapse
+  // whitespace so trivial query variations don't fragment the bucket.
+  const q = typeof payload?.query === 'string' ? payload.query.trim().replace(/\s+/g, ' ') : '';
+  if (q) return q;
+  const sid = typeof payload?.scout_id === 'string' ? payload.scout_id.trim() : '';
+  return sid || null;
+}
+
+async function computeScoutApprovalRates() {
+  const dirs = await fs.readdir(DIGEST).catch(() => []);
+  // landings[scoutKey] = Map<runId, Set<source_key>>
+  const landings = new Map();
+
+  for (const runId of dirs) {
+    if (!runId || runId.startsWith('.')) continue;
+    const logPath = path.join(DIGEST, runId, 'run.log');
+    const raw = await safeRead(logPath);
+    if (!raw) continue;
+    // Skip flat-text legacy logs quickly — they have no structured
+    // candidate events to mine.
+    if (!raw.includes('"type":"candidate"')) continue;
+    const lines = raw.split('\n');
+    for (const line of lines) {
+      if (!line || line[0] !== '{') continue;
+      if (line.indexOf('"type":"candidate"') === -1) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (!ev || ev.type !== 'candidate') continue;
+      const p = ev.payload || {};
+      const sourceKey = p.source_key || null;
+      if (!sourceKey) continue;
+      const scoutKey = normalizeScoutKey(p);
+      if (!scoutKey) continue;
+      let perRun = landings.get(scoutKey);
+      if (!perRun) {
+        perRun = new Map();
+        landings.set(scoutKey, perRun);
+      }
+      let perRunKeys = perRun.get(runId);
+      if (!perRunKeys) {
+        perRunKeys = new Set();
+        perRun.set(runId, perRunKeys);
+      }
+      perRunKeys.add(sourceKey);
+    }
+  }
+
+  if (landings.size === 0) {
+    return { rates: {}, threshold: SCOUT_APPROVAL_THRESHOLD, computed_at: Date.now() };
+  }
+
+  // Collect every (run_id, source_key) we saw and resolve verdicts in a
+  // single query. The result map is `${run_id}::${source_key} -> status`.
+  const verdictMap = new Map();
+  const sourceKeys = new Set();
+  for (const perRun of landings.values()) {
+    for (const keys of perRun.values()) {
+      for (const sk of keys) sourceKeys.add(sk);
+    }
+  }
+  if (sourceKeys.size > 0) {
+    const inList = [...sourceKeys].map((k) => sq(k)).join(',');
+    const rows = dbQuery(`
+      SELECT g.source_key, gs.run_id, gs.status
+      FROM gems g
+      JOIN gem_status gs ON g.id = gs.gem_id
+      WHERE g.source_key IN (${inList});
+    `);
+    for (const row of rows) {
+      verdictMap.set(`${row.run_id}::${row.source_key}`, row.status);
+    }
+  }
+
+  const rates = {};
+  for (const [scoutKey, perRun] of landings.entries()) {
+    let landed = 0;
+    let approved = 0;
+    let rejected = 0;
+    let shortlist = 0;
+    let untriaged = 0;
+    for (const [runId, keys] of perRun.entries()) {
+      for (const sk of keys) {
+        landed += 1;
+        const status = verdictMap.get(`${runId}::${sk}`) || null;
+        if (status === 'approved')      approved += 1;
+        else if (status === 'rejected') rejected += 1;
+        else if (status === 'shortlist') shortlist += 1;
+        else                             untriaged += 1;
+      }
+    }
+    const sample_n = approved + rejected;
+    const rate = sample_n > 0 ? approved / sample_n : null;
+    rates[scoutKey] = {
+      landed,
+      approved,
+      rejected,
+      shortlist,
+      untriaged,
+      sample_n,
+      rate,
+    };
+  }
+  return { rates, threshold: SCOUT_APPROVAL_THRESHOLD, computed_at: Date.now() };
+}
+
+async function getScoutApprovalRates() {
+  if (scoutApprovalCache && Date.now() - scoutApprovalCache.computed_at < SCOUT_APPROVAL_CACHE_MS) {
+    return scoutApprovalCache;
+  }
+  // De-dupe overlapping callers — the first request does the walk, the
+  // rest await the same promise.
+  if (scoutApprovalInFlight) return scoutApprovalInFlight;
+  scoutApprovalInFlight = (async () => {
+    try {
+      const payload = await computeScoutApprovalRates();
+      scoutApprovalCache = payload;
+      return payload;
+    } finally {
+      scoutApprovalInFlight = null;
+    }
+  })();
+  return scoutApprovalInFlight;
 }
 
 // Step 2.1 — proactive GitHub rate-limit poll. Shells out to `gh api
@@ -4078,6 +4243,18 @@ const server = http.createServer(async (req, res) => {
       try {
         const stats = getRunEtaPercentiles({ backend, depth });
         return send(res, 200, stats);
+      } catch (e) {
+        return send(res, 500, { error: e.message });
+      }
+    }
+    if (u.pathname === '/api/scouts/approval-rates' && req.method === 'GET') {
+      // Step 3.4 — historical approval-rate map for chip recolor. The
+      // panel fetches once per session and re-renders chips against the
+      // cached payload; the cache invalidates the moment a gem_status
+      // write lands (the only viewer-side mutation that changes a rate).
+      try {
+        const data = await getScoutApprovalRates();
+        return send(res, 200, data);
       } catch (e) {
         return send(res, 500, { error: e.message });
       }

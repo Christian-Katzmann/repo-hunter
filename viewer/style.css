@@ -4277,6 +4277,42 @@ kbd {
   white-space: nowrap;
 }
 
+/* ── Step 3.4 — historical approval-rate recolor ─────────────
+ * Chip border + mark tint reflects how often Christian has approved
+ * THIS scout's finds in past runs. Falls back to the cold-start `?`
+ * badge below the N=5 verdict threshold so the colour isn't read as a
+ * verdict-grounded signal when history is too thin to support one. */
+.gem-chip.confidence-high {
+  border-color: var(--keep);
+  background: var(--keep-soft);
+}
+.gem-chip.confidence-high .gem-chip-mark { color: var(--keep); }
+.gem-chip.confidence-mid {
+  border-color: var(--borderline);
+  background: var(--borderline-soft);
+}
+.gem-chip.confidence-mid .gem-chip-mark { color: var(--borderline); }
+.gem-chip.confidence-low {
+  border-color: var(--drop);
+  background: var(--drop-soft);
+}
+.gem-chip.confidence-low .gem-chip-mark { color: var(--drop); }
+.gem-chip-cold-badge {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+  margin-left: 2px;
+  opacity: 0.7;
+  line-height: 1;
+}
+.gem-chip.confidence-cold {
+  /* Cold-start chips keep the default neutral border but pick up the
+   * tiny `?` badge above. Keeping the chip itself uncolored is the
+   * point — colour means verdict-grounded signal, badge means "not
+   * yet enough verdicts to colour confidently". */
+  opacity: 0.92;
+}
+
 /* ── Pinned error tray (feature 4) ──────────────────────────
  * Sits between the status row (or chip strip when present) and the
  * scrolling log. Out of the scroll region, persistent until dismissed.

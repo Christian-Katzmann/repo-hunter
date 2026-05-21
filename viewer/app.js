@@ -2590,6 +2590,18 @@ function emptyPanelState() {
     // crossed the threshold keep the track visible afterwards.
     lastEventTsMs: 0,
     scrubberArmed: false,
+    // ─── Session 4 / Step 3.4 — confidence-recolor ───────────────────
+    //
+    // Map of `scoutKey → { landed, approved, rejected, shortlist,
+    // untriaged, sample_n, rate }` from /api/scouts/approval-rates.
+    // scoutKey is the candidate's query (preferred) or scout_id (legacy
+    // fallback). Loaded lazily on the first candidate arrival and reused
+    // for the panel session. scoutApprovalThreshold is the cold-start
+    // floor (N = 5 per the Step 3.1 lock) — chips fall back to the
+    // cold-start badge when sample_n < threshold.
+    scoutApprovalRates: null,
+    scoutApprovalThreshold: 5,
+    scoutApprovalState: 'idle', // 'idle' | 'loading' | 'loaded' | 'failed'
   };
 }
 
@@ -5100,6 +5112,13 @@ function formatStartedClock(iso) {
 // gem's detail in the run page. Hover → tooltip with confidence and
 // scout signing. Strip overflows horizontally; we don't wrap because
 // chips reading left-to-right preserve the chronological narrative.
+//
+// Step 3.4 — chips also reflect HISTORICAL approval rate per scout. The
+// chip's `c.query` (or scout_id fallback) keys into the rates map loaded
+// from /api/scouts/approval-rates. Above the cold-start threshold the
+// chip gets a green / amber / red modifier class; below it, a small `?`
+// badge marks the chip as cold-start so the colour isn't read as a
+// verdict-grounded signal.
 function renderChipStrip(backend) {
   const els = runPanelEls[backend];
   const st  = runPanelState[backend];
@@ -5116,6 +5135,8 @@ function renderChipStrip(backend) {
   // Re-render is cheap (chips are tiny + capped by run size, dozens
   // max). Idempotent — preserves existing entries' identity.
   strip.innerHTML = '';
+  const rates = st.scoutApprovalRates;
+  const threshold = st.scoutApprovalThreshold || 5;
   chips.forEach((c, idx) => {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -5123,14 +5144,93 @@ function renderChipStrip(backend) {
     chip.dataset.idx = String(idx);
     if (c.scout) chip.dataset.scout = c.scout;
     const conf = (c.confidence != null) ? `conf ${fmtConf(c.confidence)}` : '';
-    const tooltipParts = [c.headline, conf, c.scout ? `via ${c.scout}` : null].filter(Boolean);
+    const recolor = pickChipApprovalSignal(c, rates, threshold);
+    if (recolor.tier) {
+      chip.classList.add(`confidence-${recolor.tier}`);
+      chip.dataset.confidenceTier = recolor.tier;
+    }
+    if (recolor.coldStart) {
+      chip.classList.add('confidence-cold');
+    }
+    const tooltipParts = [
+      c.headline,
+      conf,
+      c.scout ? `via ${c.scout}` : null,
+      recolor.tooltip,
+    ].filter(Boolean);
     if (tooltipParts.length) chip.title = tooltipParts.join(' · ');
     const repoLabel = chipRepoLabel(c.repo);
-    chip.innerHTML = `<span class="gem-chip-mark" aria-hidden="true">◆</span><span class="gem-chip-label">${escapeHtml(repoLabel)}</span>`;
-    chip.setAttribute('aria-label', `Finding ${idx + 1}: ${c.repo || 'candidate'}`);
+    const coldBadge = recolor.coldStart
+      ? '<span class="gem-chip-cold-badge" aria-hidden="true">?</span>'
+      : '';
+    chip.innerHTML = `<span class="gem-chip-mark" aria-hidden="true">◆</span><span class="gem-chip-label">${escapeHtml(repoLabel)}</span>${coldBadge}`;
+    const ariaSuffix = recolor.aria ? ` — ${recolor.aria}` : '';
+    chip.setAttribute('aria-label', `Finding ${idx + 1}: ${c.repo || 'candidate'}${ariaSuffix}`);
     chip.addEventListener('click', () => navigateToChip(backend, idx));
     strip.appendChild(chip);
   });
+}
+
+// Step 3.4 — pick the historical signal for a chip. Returns a small
+// object: { tier, coldStart, tooltip, aria }. Three branches:
+//
+//   1. No rates loaded yet (or no key for this scout): coldStart=true,
+//      no tier — the `?` badge tells the user the colour is the scout's
+//      raw confidence, not a verdict-grounded signal.
+//   2. Below the verdict threshold (sample_n < N): coldStart=true, no
+//      tier. The chip carries its raw confidence colour, but the badge
+//      marks it as too thin to recolor by history.
+//   3. Threshold met: tier in { 'high', 'mid', 'low' } based on the
+//      approved/(approved+rejected) rate. Tooltip carries the rate and
+//      sample size honestly ("approved 4/6 in past runs · 67%").
+function pickChipApprovalSignal(candidate, rates, threshold) {
+  const key = candidate?.query || candidate?.scoutId || candidate?.scout || null;
+  if (!key || !rates) {
+    return { tier: null, coldStart: true, tooltip: null, aria: null };
+  }
+  const entry = rates[key];
+  if (!entry) {
+    return { tier: null, coldStart: true, tooltip: null, aria: null };
+  }
+  const sampleN = Number(entry.sample_n) || 0;
+  if (sampleN < threshold) {
+    // Cold-start: show the badge with a "soon-to-light" hint in the tooltip.
+    const tooltip = `cold-start: ${sampleN}/${threshold} verdicts so far`;
+    return { tier: null, coldStart: true, tooltip, aria: 'cold-start (not enough history)' };
+  }
+  const rate = Number(entry.rate);
+  if (!Number.isFinite(rate)) {
+    return { tier: null, coldStart: true, tooltip: null, aria: null };
+  }
+  const tier = rate >= 0.6 ? 'high' : rate >= 0.3 ? 'mid' : 'low';
+  const pct = Math.round(rate * 100);
+  const tooltip = `approved ${entry.approved}/${sampleN} in past runs · ${pct}%`;
+  const aria = `historical approval ${pct}%`;
+  return { tier, coldStart: false, tooltip, aria };
+}
+
+// Step 3.4 — fetch the historical approval-rate map for the chip
+// recolor. Once-per-panel-session: the map is large enough not to
+// re-fetch on every candidate, small enough to hold in memory. Server
+// invalidates its own cache on every gem_status write, so a fresh panel
+// always sees current data.
+async function loadScoutApprovalRates(backend) {
+  const st = runPanelState[backend];
+  if (!st) return;
+  if (st.scoutApprovalState === 'loading' || st.scoutApprovalState === 'loaded') return;
+  st.scoutApprovalState = 'loading';
+  try {
+    const data = await api('/api/scouts/approval-rates');
+    st.scoutApprovalRates = data?.rates || {};
+    st.scoutApprovalThreshold = Number(data?.threshold) || 5;
+    st.scoutApprovalState = 'loaded';
+    // The first candidate likely already painted with the cold-start
+    // default — repaint now that real rates have landed.
+    renderChipStrip(backend);
+  } catch (e) {
+    st.scoutApprovalState = 'failed';
+    console.warn('scout approval-rates fetch failed:', e?.message || e);
+  }
 }
 
 function chipRepoLabel(repo) {
@@ -7638,6 +7738,9 @@ function handleStreamEvent(backend, ev) {
       confidence: p.confidence ?? null,
       scout,
       scoutId: p.scout_id || null,
+      // Step 3.4 — query is the durable identifier the historical
+      // approval-rate map keys on. Falls back to scout_id at lookup time.
+      query: p.query || null,
       sourceKey: p.source_key || null,
       rowEl: null,
       ts: ev.ts,
@@ -7651,6 +7754,11 @@ function handleStreamEvent(backend, ev) {
     if (scout) {
       st.findsByScout.set(scout, (st.findsByScout.get(scout) || 0) + 1);
     }
+    // Step 3.4 — lazy-load historical approval rates on the first
+    // candidate of the panel session. Subsequent candidates re-render
+    // the strip cheaply against the cached map; the load itself is a
+    // no-op when state is already 'loaded' or 'loading'.
+    loadScoutApprovalRates(backend);
   } else if (ev.type === 'error' || (ev.type === 'notice' && ev.payload?.severity === 'error')) {
     // Mirror error-class events into the pinned tray (Session 3 feature 4).
     // The raw event row stays in the log body (alarm gutter); the tray
