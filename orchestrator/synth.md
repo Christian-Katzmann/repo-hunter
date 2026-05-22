@@ -66,14 +66,36 @@ forensic + implement pairings; non-generic stances.
    ...
    ```
 
-6. Pick a memorable, slightly humorous **nickname** for this run —
-   something thematically tied to the gems or the run's character but
-   not literal. Lowercase, kebab-case, 2-4 words, max 30 chars. Avoid
-   generic words ("results", "findings", "run") and don't repeat the
-   topic verbatim. Examples: `buried-blueprint-cache`,
-   `skill-amphitheatre`, `git-treasure-trove`, `wandering-trove-quest`,
-   `expertise-foundry`, `quiet-leverage-hunt`. Write ONLY the
-   nickname (one line, no quotes, no commentary) to:
+6. Pick a **nickname** for this run. Its only job is to let Christian
+   find this run later in a dropdown — it is a handle, not a poem.
+   Apply these rules in order:
+
+   - **Topic-anchored, not poetic.** Use the actual nouns from the
+     topic and the dominant gem cluster. No metaphor. If the hunt was
+     about gov forms, the nickname says `gov` and `form`. If banking,
+     it says `money` or `finance`.
+   - **3–6 kebab-case words, ≤30 chars, no `the-` prefix.** Banned
+     filler nouns: `haul`, `hunt`, `run`, `trove`, `vault`, `cabinet`,
+     `soup`, `clinic`, `judo`, `whisperer`, `pack`, `cellar`, `quest`,
+     `foundry`, `amphitheatre`. These are decoration; they say nothing.
+   - **When one source dominates the gems, name it.** If gov.uk appears
+     in 5+ gems, the nickname says `govuk`. If most gems are from a
+     single ecosystem (LangChain, Vercel, Anthropic, etc.), name it.
+   - **When the topic is broad, name the cluster found.** A banking hunt
+     that landed mostly on subscription detection becomes
+     `banking-subscription-finds`, not anything cute.
+   - **No abstract one-word nouns.** No `archaeology`, `dialect`,
+     `harvest`, `radar`, `lens`. Use concrete nouns.
+
+   Good examples: `govuk-borger-form-patterns`, `money-app-finance-patterns`,
+   `repo-security-sbom-tools`, `local-first-data-stores`,
+   `self-improving-ai-agents`, `automated-code-repair-tools`.
+
+   Bad examples (do not produce these): `the-anti-asterisk-haul`,
+   `forecast-fanny-pack`, `hash-brown-vault`, `night-watch-inventory`,
+   `overbuilt-repair-soup`, `ministry-of-microcopy`.
+
+   Write ONLY the nickname (one line, no quotes, no commentary) to:
    `digest/runs/{{RUN_TS}}/nickname.txt`
 
 Be specific. Be honest if a gem doesn't fit your understanding. No

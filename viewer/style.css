@@ -1187,6 +1187,17 @@ body[data-notepad="off"] #notepad { display: none; }
   box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.4);
 }
 .run-panels[hidden] { display: none; }
+/* When every visible panel is collapsed, the wrapper has no log to host
+ * and shouldn't claim 360px of vertical space below the gem grid. Shrink
+ * to fit the (bar-only) children so the page reclaims that space, and
+ * hide the wrapper-resize grip since there's no height to drag. JS sets
+ * data-all-collapsed when this condition is true; expanding any panel
+ * removes it and the wrapper flips back to its saved --run-panels-h. */
+.run-panels[data-all-collapsed="true"] {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+.run-panels[data-all-collapsed="true"] .run-panels-resize { display: none; }
 
 /* Drag-to-resize grip. The strip is a real visible affordance — a centered
  * pill so it reads as draggable from a glance, not a 6px invisible hit
@@ -1233,11 +1244,102 @@ body[data-notepad="off"] #notepad { display: none; }
 /* When stacked, separate them with a divider line. */
 .run-panel + .run-panel { border-top: 1px solid var(--border); }
 
-/* Collapsed state: just hide the log; the panel naturally shrinks to the
- * bar's height. Earlier `max-height: 40px` clipped the toggle button so
- * clicks landed off-target — fixed by letting the panel auto-size. */
+/* Inter-panel split handle. Visible only when both panels are mounted
+ * AND neither is collapsed — JS sets data-split="active" on the wrapper
+ * in those conditions. Drag adjusts Claude's flex-basis; Codex auto-fills
+ * the remainder. Mirrors the top run-panels-resize handle so the two
+ * affordances read as the same primitive. */
+.run-panel-split-handle {
+  display: none;
+  flex: 0 0 8px;
+  cursor: ns-resize;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s;
+  user-select: none;
+}
+.run-panels[data-split="active"] .run-panel-split-handle { display: flex; }
+.run-panel-split-handle::before {
+  content: "";
+  width: 36px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  opacity: 0.55;
+  transition: background 0.12s, opacity 0.12s, width 0.12s;
+}
+.run-panel-split-handle:hover { background: var(--panel-2, var(--bg)); }
+.run-panel-split-handle:hover::before,
+.run-panel-split-handle.is-dragging::before {
+  background: var(--keep);
+  opacity: 1;
+  width: 56px;
+}
+/* When dragging, kill the divider border on the sibling panels so the
+ * grip is the only visible seam. */
+.run-panel-split-handle + .run-panel { border-top: none; }
+
+/* "log only" frame mode — hides every layer between the top bar and
+ * the log itself: phase ribbon, scrubber, status row, phase summary,
+ * scout roster, top-finds rail, chip strip, recent strip, filter bar,
+ * pin bar. The log stays. The error tray and closer card stay too —
+ * they're signal (real errors, completion outcome), not chrome. Mode
+ * persists per-backend in localStorage; pressed-state styling on the
+ * toggle button mirrors the FOCUS/BALANCE/FULL and COMFORTABLE/COMPACT
+ * radio-group selected state so it reads as "this is the active mode". */
+.run-panel[data-frame="minimal"] .run-panel-ribbon,
+.run-panel[data-frame="minimal"] .run-panel-scrubber,
+.run-panel[data-frame="minimal"] .run-panel-status,
+.run-panel[data-frame="minimal"] .run-panel-phase-summary,
+.run-panel[data-frame="minimal"] .run-panel-roster,
+.run-panel[data-frame="minimal"] .run-panel-rail,
+.run-panel[data-frame="minimal"] .run-panel-chips,
+.run-panel[data-frame="minimal"] .run-panel-recent,
+.run-panel[data-frame="minimal"] .run-panel-filter,
+.run-panel[data-frame="minimal"] .run-panel-pin-bar {
+  display: none;
+}
+.run-panel-frame-toggle[aria-pressed="true"] {
+  background: var(--keep-soft, rgba(120, 180, 120, 0.10));
+  border-color: var(--keep, rgba(120, 180, 120, 0.5));
+  color: var(--keep, inherit);
+}
+
+/* Collapsed state: drop the log AND the secondary chrome so the bar
+ * reads as one calm line — backend chip + headline + (stop/resume if
+ * the hunt is live) + expand. Everything stays mounted so state
+ * survives the round-trip; we just hide-from-layout. Applies at every
+ * width: the expanded bar is the captain's console, the collapsed bar
+ * is the "is anything happening here?" glance. Earlier `max-height: 40px`
+ * clipped the toggle button so clicks landed off-target — letting the
+ * panel auto-size fixed that. */
 .run-panel.collapsed { flex: 0 0 auto; }
-.run-panel.collapsed .run-log { display: none; }
+.run-panel.collapsed .run-log,
+.run-panel.collapsed .log-layer-toggle,
+.run-panel.collapsed .run-panel-density-toggle,
+.run-panel.collapsed .run-panel-frame-toggle,
+.run-panel.collapsed .run-log-find,
+.run-panel.collapsed .run-panel-copy,
+.run-panel.collapsed .run-panel-pause,
+.run-panel.collapsed .run-panel-ribbon,
+.run-panel.collapsed .run-panel-status,
+.run-panel.collapsed .run-panel-phase-summary,
+.run-panel.collapsed .run-panel-chips,
+.run-panel.collapsed .run-panel-recent,
+.run-panel.collapsed .run-panel-roster,
+.run-panel.collapsed .run-panel-rail,
+.run-panel.collapsed .run-panel-filter,
+.run-panel.collapsed .run-panel-scrubber,
+.run-panel.collapsed .run-panel-pin-bar,
+.run-panel.collapsed .run-panel-pin-here,
+.run-panel.collapsed .run-panel-closer {
+  display: none;
+}
+/* Stop & resume stay — a running or paused hunt can still be acted on
+ * from the collapsed bar without forcing the user to expand the log. */
 
 /* ─── Mobile / narrow-window pattern ──────────────────────────────────
  *
@@ -1255,10 +1357,8 @@ body[data-notepad="off"] #notepad { display: none; }
  *     beat already wired), so the user can still tell a hunt is running
  *     without the log eating the screen.
  *
- * On mobile collapsed, we also hide the bar's secondary controls (find,
- * layer toggle, copy buttons, density tools) since they're useless when
- * the log isn't visible and they cause the bar to wrap into three rows.
- * The expand grip and the live status read are what matter at-a-glance. */
+ * The collapsed-state hide-list now lives at all widths (above), so this
+ * block only carries the mobile-specific layout tweaks. */
 @media (max-width: 800px) {
   .run-panels {
     /* Drop the desktop 360px floor — let the wrapper shrink to its
@@ -1284,34 +1384,14 @@ body[data-notepad="off"] #notepad { display: none; }
     font-size: 13px;
     min-height: 36px;
   }
-
-  /* Collapsed on mobile: keep only the identity + headline + the expand
-   * button. Everything else stays mounted (so state survives) but is
-   * hidden from layout so the bar reads as one calm line. */
-  .run-panel.collapsed .log-layer-toggle,
-  .run-panel.collapsed .run-panel-density-toggle,
-  .run-panel.collapsed .run-log-find,
-  .run-panel.collapsed .run-panel-copy,
-  .run-panel.collapsed .run-panel-pause,
-  .run-panel.collapsed .run-panel-ribbon,
-  .run-panel.collapsed .run-panel-status,
-  .run-panel.collapsed .run-panel-phase-summary,
-  .run-panel.collapsed .run-panel-chips,
-  .run-panel.collapsed .run-panel-recent,
-  .run-panel.collapsed .run-panel-roster,
-  .run-panel.collapsed .run-panel-rail,
-  .run-panel.collapsed .run-panel-filter,
-  .run-panel.collapsed .run-panel-scrubber,
-  .run-panel.collapsed .run-panel-pin-bar,
-  .run-panel.collapsed .run-panel-pin-here {
-    display: none;
-  }
-  /* Stop button stays — a running hunt can still be ended from the
-   * collapsed bar without forcing the user to expand the log first. */
 }
 
 /* Backend chip in the panel bar — small uppercase label that visually
- * distinguishes Claude from Codex when both panels are visible. */
+ * distinguishes Claude from Codex when both panels are visible. Also a
+ * click target: tapping the chip toggles the panel's collapsed state,
+ * giving users a fat affordance up to ~70px from the bar's left edge
+ * instead of having to land on the small "collapse"/"expand" text on
+ * the right. */
 .run-panel-backend {
   font-family: var(--mono);
   font-size: 10px;
@@ -1322,7 +1402,12 @@ body[data-notepad="off"] #notepad { display: none; }
   border-radius: 3px;
   background: var(--bg);
   border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s, border-color 0.12s, transform 0.06s;
 }
+.run-panel-backend:hover { background: var(--panel-2, var(--bg)); }
+.run-panel-backend:active { transform: translateY(1px); }
 .run-panel[data-backend="claude"] .run-panel-backend {
   color: #c87a3a;
   border-color: rgba(200, 122, 58, 0.4);
@@ -3171,7 +3256,7 @@ body[data-mode="ideas"] .ideas-chrome {
 .run-option-delete {
   background: transparent;
   border: 1px solid transparent;
-  padding: 4px;
+  padding: 6px 7px;
   border-radius: 3px;
   display: inline-flex;
   align-items: center;
@@ -3181,6 +3266,10 @@ body[data-mode="ideas"] .ideas-chrome {
   cursor: pointer;
   transition: opacity 0.1s, color 0.1s, border-color 0.1s, background 0.1s;
 }
+/* Stretch hit-testing across the whole button — SVG paths with fill:none
+ * only catch clicks on stroked pixels, so without this a click in the
+ * empty interior of the trash icon misses the button entirely. */
+.run-option-delete svg { pointer-events: none; }
 .run-option:hover .run-option-delete,
 .run-option:focus-within .run-option-delete {
   opacity: 0.55;
@@ -5204,4 +5293,665 @@ button.recent-event:hover {
 .rehearsal-risk-copy:hover {
   color: var(--text);
   border-color: var(--borderline);
+}
+
+/* ─── home / inbox ───────────────────────────────────── */
+/*
+ * Inbox-style landing view. Each row is one run's synthesis. The header
+ * stays put; the rest of the existing app chrome (run picker, view tabs,
+ * detail panel) hides when body[data-page="home"]. Click a row to open
+ * the run viewer; click the brand to come back to the inbox.
+ *
+ * Visual model: Gmail at rest. Calm dark surface, prose-readable
+ * column, unread state in weight + faint left rule, time on the right.
+ * The list trusts its own rhythm — no card chrome, no shadows, no
+ * gradients. The rows ARE the design.
+ */
+
+/* The brand sits in <header> as a button so it can also be the
+   "back to inbox" affordance. Strip default button chrome so it
+   reads as a wordmark, not a control. */
+header > .brand {
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+header > .brand:hover {
+  background: var(--panel);
+  border-color: var(--border);
+}
+
+/* Page swap: home replaces main when active. The header is shared. */
+body[data-page="home"] main,
+body[data-page="home"] #notepad-reopen,
+body[data-page="home"] #run-picker,
+body[data-page="home"] #run-panels,
+body[data-page="home"] header > nav.tabs,
+body[data-page="home"] header > .mode-toggle,
+body[data-page="home"] header > #new-run-btn,
+body[data-page="home"] header > .ideas-chrome,
+body[data-page="home"] header > .settings-btn,
+body[data-page="run"] #home {
+  display: none !important;
+}
+
+#home {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+  background: var(--bg);
+}
+.home-list-pane {
+  flex: 0 0 380px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.home-reader-pane {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.home-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 14px;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+.home-search {
+  position: relative;
+  flex: 1 1 auto;
+}
+.home-search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+#home-search-input {
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 8px 12px 8px 32px;
+  border-radius: 6px;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.12s;
+}
+#home-search-input::placeholder { color: var(--muted); }
+#home-search-input:focus { border-color: var(--border-strong); }
+#home-new-run {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1;
+  font-weight: 600;
+}
+
+.home-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+}
+.home-row {
+  display: grid;
+  grid-template-columns: 12px 1fr auto;
+  align-items: baseline;
+  column-gap: 12px;
+  row-gap: 2px;
+  padding: 12px 16px 12px 12px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  position: relative;
+  transition: background 0.08s;
+}
+.home-row:hover { background: var(--panel); }
+.home-row:focus-visible {
+  outline: none;
+  background: var(--panel);
+  box-shadow: inset 2px 0 0 var(--borderline);
+}
+.home-row[data-selected="true"] {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--borderline);
+}
+/* Unread dot. Filled circle for unread, hollow when read. Sits in the
+   first grid column so prose stays aligned regardless of state. */
+.home-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--borderline);
+  align-self: center;
+  transform: translateY(2px);
+}
+.home-row[data-read="true"] .home-dot {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+}
+
+.home-topic {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  text-transform: lowercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  grid-column: 2;
+}
+
+.home-body {
+  min-width: 0;
+  grid-column: 2;
+}
+.home-headline {
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.35;
+  color: var(--text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-snippet {
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+/* Meta column on the right edge: gem count + time. Two-line stack
+   so each carries its own weight; mono so the timestamps and numbers
+   feel like receipts, not prose. Spans all three row tracks so it
+   sits centered against the row's full height. */
+.home-meta {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+  align-self: center;
+  white-space: nowrap;
+}
+.home-meta .home-gems {
+  color: var(--text);
+  font-size: 10.5px;
+}
+.home-meta .home-gems strong {
+  font-weight: 500;
+}
+.home-dot { grid-column: 1; grid-row: 1; align-self: center; }
+
+/* Per-row delete drawer. Hidden off the right edge by default; slides
+   in horizontally when the row is hovered or focused, fully covering
+   the meta column so the action reads as "destructive replacement of
+   what's there." Solid red surface so it can't be missed.
+   The row already clips overflow via the list's overflow-y:auto. */
+.home-row { overflow: hidden; }
+.home-row-delete {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #c44a4a;
+  border: 0;
+  border-radius: 0;
+  color: #fff;
+  cursor: pointer;
+  transform: translateX(100%);
+  transition: transform 0.16s cubic-bezier(0.2, 0.7, 0.2, 1), background 0.12s;
+  padding: 0;
+}
+.home-row:hover .home-row-delete,
+.home-row-delete:focus-visible {
+  transform: translateX(0);
+}
+.home-row-delete:hover {
+  background: #d65454;
+}
+.home-row-delete svg {
+  display: block;
+  color: #fff;
+}
+
+/* ─── delete-confirm modal ────────────────────────────
+ * Replaces the browser's native confirm() with a styled card matching
+ * the screenshot the user shared: title, description paragraph,
+ * Cancel + red Delete buttons, footnote. Reuses .modal chrome from
+ * the new-run modal — only the danger CTA and target/explain
+ * paragraph styles are bespoke.
+ */
+.home-delete-modal {
+  width: 460px;
+  margin: auto;  /* re-enable dialog centering — the global *{margin:0}
+                    reset clobbered the UA's default `margin: auto`. */
+}
+.home-delete-modal .modal-header h2 {
+  font-family: var(--sans);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  text-transform: none;
+}
+.home-delete-target {
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+  margin: 0;
+}
+.home-delete-target strong {
+  font-weight: 600;
+  word-break: break-word;
+}
+.home-delete-explain {
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  margin: 0;
+}
+.home-delete-footnote {
+  text-align: center;
+  font-family: var(--sans);
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 0 20px 16px;
+  margin-top: -4px;
+}
+
+/* Red CTA — matches the drawer's surface for visual consistency. The
+   existing .cta token is ochre, which is wrong for a destructive
+   action. Scoped to this button so it doesn't override anywhere else. */
+button.danger-cta {
+  background: #c44a4a;
+  border: 1px solid #c44a4a;
+  color: #fff;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 9px 16px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s;
+}
+button.danger-cta:hover {
+  background: #d65454;
+  border-color: #d65454;
+}
+button.danger-cta:focus-visible {
+  outline: 2px solid #ff9090;
+  outline-offset: 2px;
+}
+
+/* In-progress / incomplete states. A running hunt pulses; an
+   incomplete one (failed/crashed) gets a faint warning rail on the
+   left so it reads as "this needs your attention" without shouting. */
+.home-row[data-state="running"] .home-dot {
+  background: var(--keep);
+  animation: home-pulse 1.8s ease-in-out infinite;
+}
+.home-row[data-state="running"] .home-headline { color: var(--text); }
+.home-row[data-state="running"] .home-snippet::after {
+  content: 'running…';
+  color: var(--keep);
+  font-style: italic;
+}
+.home-row[data-state="incomplete"] .home-dot {
+  background: var(--drop);
+}
+.home-row[data-state="incomplete"]::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 2px;
+  background: var(--drop-soft);
+  border-radius: 1px;
+}
+@keyframes home-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* Backend mark slipped after the topic. Tiny, neutral, so it reads
+   as a label not a status. */
+.home-backend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.7;
+  margin-left: 6px;
+}
+.home-backend svg { color: var(--muted); }
+
+.home-empty {
+  padding: 48px 20px;
+  text-align: center;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 13px;
+}
+.home-empty strong {
+  display: block;
+  color: var(--text);
+  font-weight: 500;
+  margin-bottom: 4px;
+  font-size: 14px;
+}
+
+/* ─── reader pane ─────────────────────────────────────
+ * The right side of the inbox. Shows the selected run's synthesis as
+ * a readable document with a topic + time chip, gem stats, and a
+ * "Go to hunt" CTA. The pane has its own scroll so very long
+ * syntheses don't drag the list along.
+ */
+.home-reader-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-family: var(--sans);
+  text-align: center;
+  padding: 48px 20px;
+}
+.home-reader-empty-title {
+  font-size: 15px;
+  color: var(--text);
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+.home-reader-empty-hint {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.home-reader {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  min-height: 0;
+}
+.home-reader-header {
+  flex: 0 0 auto;
+  padding: 28px 48px 20px;
+  border-bottom: 1px solid var(--border);
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+  position: relative;
+}
+.home-reader-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+/* Topic line — a button so it can toggle the full prompt panel, but
+   styled as a label so it doesn't look like a control. The bare
+   "topic" label is a ::before; only the caret hints at the affordance,
+   and only when the row has a real prompt worth expanding. */
+.home-reader-topic {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  padding: 1px 2px;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+  color: var(--text);
+  cursor: default;
+  max-width: 600px;
+  min-width: 0;
+  text-align: left;
+}
+.home-reader-topic-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.home-reader-topic::before {
+  content: 'topic';
+  color: var(--muted);
+  margin-right: 4px;
+  letter-spacing: 0.05em;
+  font-weight: 400;
+  flex: 0 0 auto;
+}
+.home-reader-topic-caret {
+  display: none;
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.home-reader-topic--expandable {
+  cursor: pointer;
+}
+.home-reader-topic--expandable .home-reader-topic-caret {
+  display: inline-block;
+}
+.home-reader-topic--expandable:hover {
+  background: var(--panel);
+}
+.home-reader-topic--expandable:hover .home-reader-topic-caret {
+  color: var(--text);
+}
+.home-reader-topic[aria-expanded="true"] .home-reader-topic-caret {
+  transform: rotate(-180deg);
+  color: var(--text);
+}
+.home-reader-topic[aria-expanded="true"] .home-reader-topic-text {
+  /* Once expanded, the truncated preview is redundant — let it stay
+     visible but de-emphasized so the focus shifts to the panel below. */
+  color: var(--muted);
+}
+
+/* Full-prompt panel — shown when the topic line is expanded. The
+   prompt is often a 200-line orchestrator template, so the panel
+   has its own scroll and a readable mono surface. */
+.home-reader-prompt {
+  margin: 10px 0 0;
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.home-reader-time {
+  color: var(--muted);
+  white-space: nowrap;
+  margin-left: auto;
+}
+.home-reader-title {
+  font-family: var(--serif);
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text);
+  margin: 0 0 14px;
+  letter-spacing: -0.01em;
+}
+.home-reader-stats {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+  margin-bottom: 18px;
+}
+.home-reader-gems strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.home-reader-backend {
+  text-transform: lowercase;
+}
+.home-reader-actions {
+  display: flex;
+  gap: 8px;
+}
+#home-reader-open {
+  padding: 8px 16px;
+  font-size: 12px;
+  font-family: var(--mono);
+  letter-spacing: 0.02em;
+}
+
+.home-reader-body {
+  padding: 28px 48px 80px;
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+  font-family: var(--serif);
+  font-size: 15.5px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.home-reader-body h1 { display: none; }  /* the page header already shows the title */
+.home-reader-body h2 {
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 36px 0 14px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.home-reader-body h3 {
+  font-family: var(--sans);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 28px 0 10px;
+  letter-spacing: -0.005em;
+}
+.home-reader-body p { margin: 0 0 14px; }
+.home-reader-body ul, .home-reader-body ol {
+  margin: 0 0 16px;
+  padding-left: 24px;
+}
+.home-reader-body li { margin-bottom: 6px; }
+.home-reader-body code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+.home-reader-body pre {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 16px;
+}
+.home-reader-body pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.home-reader-body a {
+  color: var(--link);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: border-color 0.12s;
+}
+.home-reader-body a:hover { border-bottom-color: var(--link); }
+.home-reader-body strong { color: var(--text); font-weight: 600; }
+.home-reader-body em { font-style: italic; }
+.home-reader-body hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 28px 0;
+}
+.home-reader-body blockquote {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 14px;
+  margin: 0 0 16px;
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* Narrow viewport — collapse to a single pane. The reader stacks
+   below the list so the user can still scan-then-read on a phone
+   or split-screen layout. */
+@media (max-width: 880px) {
+  #home { flex-direction: column; }
+  .home-list-pane {
+    flex: 0 0 auto;
+    max-height: 50vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .home-reader-header,
+  .home-reader-body { padding-left: 20px; padding-right: 20px; }
+  .home-reader-title { font-size: 22px; }
 }

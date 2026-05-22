@@ -112,6 +112,16 @@ needed. Use the model/reasoning values from the table above for each role.
 The system lives in `~/Dev/Playground/repo-hunter/`. You are running in that
 directory (or its parent — verify with `pwd`).
 
+Launcher-provided preflight is authoritative. When
+`REPO_HUNTER_ASSIGNMENTS_PRECOMPILED=1`, do not re-inspect
+`scripts/hunt-tools.mjs` or rebuild the route unless one of the prepared files
+is missing or invalid. Read `assignments.json`, `memory-packet.json`, and
+`preflight.json`, then dispatch scouts.
+
+Shell hygiene: prefer `rg` when `command -v rg` succeeds. If it is missing in
+the viewer-spawned environment, use `grep`/`find` immediately and continue; a
+missing `rg` is not a hunt failure.
+
 ---
 
 ## Crash safety contract — non-negotiable
@@ -748,7 +758,13 @@ exposes `web` (search) and `browser` (fetch / render). Use them in
 place of Anthropic's `WebSearch` + `WebFetch`. Substitute the same
 placeholders (`{SCOUT_ID}`, `{TOPIC}`, `{PROFILE}`, `{QUERY}`, `{SITE}`,
 `{CAPTURE}`, `{TIER}`, `{LANGUAGE}`, `{FLAVOR}`, `{PROFILE_GEM_DEF}`,
-`{OUTPUT_PATH}`).
+`{MCP_TOOLS}`, `{OUTPUT_PATH}`).
+
+If the assignment row has `mcp_servers_required`, read
+`digest/runs/<TS>/mcp/<SCOUT_ID>.json` when present and substitute a compact
+`MCP TOOLS` block. The block must name the server id, expected tool names,
+health/warnings from preflight, and the fallback rule. If no MCPs are declared,
+set `{MCP_TOOLS}` to `(none declared)`.
 
 ```
 You are a Repo Hunter WEB scout (Codex backend). Your job: use Codex's
@@ -778,6 +794,9 @@ ASSIGNMENT
 - Evidence capture mode: {CAPTURE}  (text = excerpt only; screenshot =
   also navigate via browser tool and capture a PNG)
 
+MCP TOOLS
+{MCP_TOOLS}
+
 WHAT IS A GEM (under profile: {PROFILE})
 {PROFILE_GEM_DEF}
 
@@ -788,6 +807,20 @@ UNIVERSAL REJECTS (web edition)
 - Aggregator pages that link out without quoting the source.
 
 PROCESS
+For `domain-availability`: generate 10-15 candidate names for this
+assignment's lens, then check the primary TLD first with the
+`mcp-domain-availability` server's `check_domain` tool when it is available
+(often surfaced as `mcp__mcp-domain-availability__check_domain`). Check
+secondary TLDs only for survivors. Do not spend orchestration time trying to
+install or discover a missing MCP mid-run: if the tool is not in your active
+tool list, use official WHOIS / registry / registrar pages through available
+web/browser/shell tools, then set `availability_confidence: "low"` unless the
+source proves the status clearly. For finalist candidates, use web/browser
+against official trademark surfaces (DKPTO, EUIPO, USPTO for Danish prompts).
+Promote only viable candidates, with `source_key`-ready domains shaped as
+`domain:<ascii-fqdn>`.
+
+For all other web profiles:
 1. Call the web search tool ONCE with the supplied query. Pick ~3–5
    promising URLs from the first batch.
 2. For each promising URL, fetch the page via the browser tool and
@@ -813,6 +846,26 @@ Write ONLY a valid JSON array to `{OUTPUT_PATH}`. Each candidate:
   "flavor": "{FLAVOR}",
   "profile": "{PROFILE}",
   "search_kind": "web",
+  "domain": "<domain candidate, required for domain-availability>",
+  "display_domain": "<Unicode display form, required for domain-availability>",
+  "ascii_domain": "<IDNA ASCII FQDN, required for domain-availability>",
+  "primary_tld": "<primary TLD, e.g. .dk, required for domain-availability>",
+  "secondary_tlds": ["<secondary TLDs, required for domain-availability>"],
+  "lens": "<candidate lens, required for domain-availability>",
+  "tlds": {
+    ".dk": {
+      "domain": "<fqdn>",
+      "available": true,
+      "status": "available",
+      "availability_confidence": "high",
+      "registrar_price_usd": null,
+      "source_url": "mcp://mcp-domain-availability/check_domain",
+      "checked_at": "<ISO timestamp>"
+    }
+  },
+  "trademark_flags": [],
+  "brand_collision_flags": [],
+  "audience_fit_note": "<why this name fits the audience>",
   "source": {
     "backend": "web",
     "url": "<page URL>",
@@ -1077,6 +1130,49 @@ node scripts/hunt-tools.mjs finalize-run \
 If there are no KEEP/BORDERLINE candidates, still write/leave an empty manifest
 and run `finalize-run` with zeros.
 
+### Gem title rules
+
+The title is the line Christian reads first, often without the
+summary. It must work on its own. Apply these rules:
+
+1. **Shape: `<Source>: <The rule in everyday English>`.** Source is
+   the brand, site, repo, or project (e.g. `GOV.UK`, `Borger.dk`,
+   `MicroFlo`, `owner/repo`). The colon-part is max ~12 words and
+   reads like a tip a friend would give you.
+2. **No CSS class names, ARIA attributes, framework names, or
+   compound technical jargon in the title.** No `aria-describedby`,
+   `input-char-4`, `role='alert'`, `CRDT`, `RDF`, `HNSW`, `JSON-LD`,
+   `MXNet`, `OAuth2`, `CycloneDX`. These belong in the body.
+3. **No stacked patterns separated by `+` or `&`.** If a gem covers
+   three rules, pick the strongest one for the title; list the other
+   two in the summary. Titles like `X + Y + Z Pattern` are banned.
+4. **Banned title nouns:** `pattern`, `methodology`, `framework`,
+   `system`, `paradigm`, `principle`, `protocol`, `engine`, `surface`,
+   `gateway`, `manifesto`, `architecture`, `discipline`, `canon`.
+   Use plain verbs instead. If you must say it's a framework, the
+   project's own name carries that signal.
+5. **No empty descriptors:** `Industrial-Grade`, `Production-Ready`,
+   `Cutting-Edge`, `Next-Generation`, `Self-`, `Multi-`. These add
+   bytes, not meaning.
+
+**Good titles:**
+- `Borger.dk: Warn users when they're about to misread the page`
+- `MicroFlo: Visual dataflow programming for microcontrollers`
+- `Public Sans: A US gov typeface chosen for accessibility, not style`
+- `percpu: Diagnose the bottleneck before splitting workloads`
+- `GOV.UK: One question per page, with a 'Continue' button — never 'Next'`
+
+**Bad titles (do not produce these):**
+- `Borger.dk HTML Guide: Fieldset Groups + 4-State Validation + Dual Help Text Modes`
+- `Det Fælles Designsystem: Field Width as Expected-Length Signal (input-char-4)`
+- `EU Component Library: Two-Level Form Validation with role='alert' and role='heading'`
+- `PluginEval: Three-Layer Skill Quality Methodology`
+- `Skill-as-Contract: Mandatory Skill Invocation as Quality Gate`
+
+The same rules apply to the `title` field in candidate JSON returned
+by scouts. If a scout sends a stacked or jargon-y title, rewrite it
+during the gem-write step — don't pass it through.
+
 ### Gem writing style
 
 Write every gem like you're briefing a smart, busy entrepreneur over
@@ -1221,12 +1317,35 @@ YOUR JOB
    Exhibited by: gems 002, 005, 008.
    ...
 
-6. Pick a memorable, slightly humorous **nickname** for this run — something
-   thematically tied to the gems or the run's character but not literal.
-   Lowercase, kebab-case, 2-4 words, max 30 chars. Avoid generic words
-   ("results", "findings", "run") and don't repeat the topic verbatim.
-   Examples: "buried-blueprint-cache", "skill-amphitheatre", "git-treasure-trove",
-   "wandering-trove-quest", "expertise-foundry", "quiet-leverage-hunt".
+6. Pick a **nickname** for this run. Its only job is to let Christian find
+   this run later in a dropdown — it is a handle, not a poem. Apply these
+   rules in order:
+
+   - **Topic-anchored, not poetic.** Use the actual nouns from the topic
+     and the dominant gem cluster. No metaphor. If the hunt was about gov
+     forms, the nickname says `gov` and `form`. If banking, it says `money`
+     or `finance`.
+   - **3–6 kebab-case words, ≤30 chars, no `the-` prefix.** Banned filler
+     nouns: `haul`, `hunt`, `run`, `trove`, `vault`, `cabinet`, `soup`,
+     `clinic`, `judo`, `whisperer`, `pack`, `cellar`, `quest`, `foundry`,
+     `amphitheatre`. These are decoration; they say nothing.
+   - **When one source dominates the gems, name it.** If gov.uk appears in
+     5+ gems, the nickname says `govuk`. If most gems are from a single
+     ecosystem (LangChain, Vercel, Anthropic, etc.), name it.
+   - **When the topic is broad, name the cluster found.** A banking hunt
+     that landed mostly on subscription detection becomes
+     `banking-subscription-finds`, not anything cute.
+   - **No abstract one-word nouns.** No `archaeology`, `dialect`, `harvest`,
+     `radar`, `lens`. Use concrete nouns.
+
+   Good examples: `govuk-borger-form-patterns`, `money-app-finance-patterns`,
+   `repo-security-sbom-tools`, `local-first-data-stores`,
+   `self-improving-ai-agents`, `automated-code-repair-tools`.
+
+   Bad examples (do not produce these): `the-anti-asterisk-haul`,
+   `forecast-fanny-pack`, `hash-brown-vault`, `night-watch-inventory`,
+   `overbuilt-repair-soup`, `ministry-of-microcopy`.
+
    Write ONLY the nickname (one line, no quotes, no commentary) to:
    digest/runs/<TIMESTAMP>/nickname.txt
 
@@ -1463,25 +1582,69 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
    `TOPIC`):
 
    ```bash
-   SEARCH_BACKEND="${REPO_HUNTER_SEARCH_BACKEND:-github}"
+   if [ "${REPO_HUNTER_ASSIGNMENTS_PRECOMPILED:-}" = "1" ]; then
+     if [ "${REPO_HUNTER_ROUTE_MODE:-}" = "auto" ]; then
+       if [ -n "${REPO_HUNTER_ROUTE_PROFILE:-}" ]; then
+         echo "Auto-routed: ${REPO_HUNTER_SEARCH_BACKEND:-github} + ${REPO_HUNTER_ROUTE_PROFILE} (confidence ${REPO_HUNTER_ROUTE_CONFIDENCE:-?})"
+       else
+         echo "Auto-routed: ${REPO_HUNTER_SEARCH_BACKEND:-github}"
+       fi
+     elif [ -n "${REPO_HUNTER_SEARCH_BACKEND:-}" ]; then
+       echo "Manually routed: ${REPO_HUNTER_SEARCH_BACKEND}"
+     fi
+     echo "assignments pre-compiled by launcher; skipping compile/memory/preflight"
+   else
+   SEARCH_BACKEND="${REPO_HUNTER_SEARCH_BACKEND:-}"
+   ROUTE_PROFILE="${REPO_HUNTER_ROUTE_PROFILE:-}"
+   ROUTE_MODE="${REPO_HUNTER_ROUTE_MODE:-}"
+   ROUTE_CONFIDENCE="${REPO_HUNTER_ROUTE_CONFIDENCE:-}"
+   ROUTE_FALLBACK="${REPO_HUNTER_ROUTE_FALLBACK:-}"
+   ROUTE_REASON=""
    case "$TOPIC" in
-     BACKEND=web:*)    SEARCH_BACKEND=web;    TOPIC="${TOPIC#BACKEND=web:}" ;;
-     BACKEND=hybrid:*) SEARCH_BACKEND=hybrid; TOPIC="${TOPIC#BACKEND=hybrid:}" ;;
-     BACKEND=github:*) SEARCH_BACKEND=github; TOPIC="${TOPIC#BACKEND=github:}" ;;
+     BACKEND=web:*)    SEARCH_BACKEND=web;    ROUTE_MODE=manual; ROUTE_REASON="BACKEND=web prefix";    TOPIC="${TOPIC#BACKEND=web:}" ;;
+     BACKEND=hybrid:*) SEARCH_BACKEND=hybrid; ROUTE_MODE=manual; ROUTE_REASON="BACKEND=hybrid prefix"; TOPIC="${TOPIC#BACKEND=hybrid:}" ;;
+     BACKEND=github:*) SEARCH_BACKEND=github; ROUTE_MODE=manual; ROUTE_REASON="BACKEND=github prefix"; TOPIC="${TOPIC#BACKEND=github:}" ;;
    esac
+   if [ -z "$SEARCH_BACKEND" ]; then
+     ROUTE_JSON="$(node scripts/hunt-tools.mjs classify-topic --topic "$TOPIC")"
+     SEARCH_BACKEND="$(node -e 'const r=JSON.parse(process.argv[1]); process.stdout.write(r.backend || "github")' "$ROUTE_JSON")"
+     ROUTE_PROFILE="$(node -e 'const r=JSON.parse(process.argv[1]); process.stdout.write(r.profile || "")' "$ROUTE_JSON")"
+     ROUTE_CONFIDENCE="$(node -e 'const r=JSON.parse(process.argv[1]); process.stdout.write(r.confidence == null ? "" : String(r.confidence))' "$ROUTE_JSON")"
+     ROUTE_FALLBACK="$(node -e 'const r=JSON.parse(process.argv[1]); process.stdout.write(r.fallback_reason || "")' "$ROUTE_JSON")"
+     ROUTE_MODE=auto
+   elif [ -z "$ROUTE_MODE" ]; then
+     ROUTE_MODE=manual
+     ROUTE_REASON="REPO_HUNTER_SEARCH_BACKEND env"
+   fi
+   if [ "$ROUTE_MODE" = "auto" ]; then
+     if [ -n "$ROUTE_FALLBACK" ]; then
+       echo "Auto-routed: $SEARCH_BACKEND + ${ROUTE_PROFILE:-skills} (low confidence; fallback)"
+     elif [ -n "$ROUTE_PROFILE" ]; then
+       echo "Auto-routed: $SEARCH_BACKEND + $ROUTE_PROFILE (confidence ${ROUTE_CONFIDENCE:-?})"
+     else
+       echo "Auto-routed: $SEARCH_BACKEND"
+     fi
+   else
+     echo "Manually routed: $SEARCH_BACKEND${ROUTE_REASON:+ ($ROUTE_REASON)}"
+   fi
+
+   COMPILE_TOPIC="$TOPIC"
+   if [ -n "$ROUTE_PROFILE" ]; then
+     COMPILE_TOPIC="PROFILE=$ROUTE_PROFILE: $TOPIC"
+   fi
 
    if [ "$SEARCH_BACKEND" = "web" ]; then
      node scripts/hunt-tools.mjs compile-assignments-web \
-       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --run-id "<TIMESTAMP>" --topic "$COMPILE_TOPIC" --depth "<DEPTH>" \
        --preset "<PRESET>" --backend "codex"
    elif [ "$SEARCH_BACKEND" = "hybrid" ]; then
      node scripts/hunt-tools.mjs compile-assignments-web \
-       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --run-id "<TIMESTAMP>" --topic "$COMPILE_TOPIC" --depth "<DEPTH>" \
        --preset "<PRESET>" --backend "codex"
      mv "digest/runs/<TIMESTAMP>/assignments.json" \
         "digest/runs/<TIMESTAMP>/assignments-web.json"
      node scripts/hunt-tools.mjs compile-assignments \
-       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --run-id "<TIMESTAMP>" --topic "$COMPILE_TOPIC" --depth "<DEPTH>" \
        --preset "<PRESET>" --backend "codex"
      jq -s '
        .[0] as $gh | .[1] as $web
@@ -1496,13 +1659,14 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
         "digest/runs/<TIMESTAMP>/assignments.json"
    else
      node scripts/hunt-tools.mjs compile-assignments \
-       --run-id "<TIMESTAMP>" --topic "$TOPIC" --depth "<DEPTH>" \
+       --run-id "<TIMESTAMP>" --topic "$COMPILE_TOPIC" --depth "<DEPTH>" \
        --preset "<PRESET>" --backend "codex"
    fi
 
    node scripts/hunt-tools.mjs memory-packet --run-id "<TIMESTAMP>"
    node scripts/hunt-tools.mjs preflight-assignments \
      --run-id "<TIMESTAMP>" --topic "$TOPIC" --backend "codex"
+   fi
    ```
    Read `digest/runs/<TIMESTAMP>/assignments.json`, `memory-packet.json`,
    and `preflight.json`. If preflight returns `no_viable_assignments`, stop
@@ -1525,8 +1689,9 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
     matching prompt template (GitHub hunter for code/repo, Web hunter
     for web) with each row's values substituted in (`{PROFILE}`,
     `{SEARCH_KIND}` / `{QUERY}` / `{SITE}` / `{CAPTURE}`, the
-    profile-specific `{PROFILE_GEM_DEF}`, `{SCOUT_ID}` = `wave1-<n>`,
-    `{OUTPUT_PATH}` = `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`).
+    profile-specific `{PROFILE_GEM_DEF}`, `{MCP_TOOLS}` when declared,
+    `{SCOUT_ID}` = `wave1-<n>`, `{OUTPUT_PATH}` =
+    `digest/runs/<TIMESTAMP>/scouts/wave1-<n>.json`).
     Pure-web hunts finish in ~60 seconds; pure-GitHub in ~3–5 minutes;
     hybrid in between.
 13. After EACH wait returns and BEFORE `close_agent`, run

@@ -188,6 +188,69 @@ async function listRuns() {
   return runs;
 }
 
+// Inbox view — same set of runs as listRuns(), enriched with a short
+// synthesis preview (headline + first paragraph) so each row can be read
+// at a glance without opening the run. Keeps the heavy parts (full
+// synthesis markdown, gem bodies) on the per-run endpoints; only the
+// snippet needed for the row is shipped here.
+async function listHome() {
+  const runs = await listRuns();
+  const enriched = await Promise.all(runs.map(async (r) => {
+    if (r.in_progress || r.incomplete || !r.synthesis_written) return r;
+    const text = await safeRead(path.join(DIGEST, r.timestamp, 'synthesis.md'));
+    if (!text) return r;
+    const preview = synthesisPreview(text);
+    return { ...r, preview };
+  }));
+  return enriched;
+}
+
+// Pull a headline + first prose paragraph out of a synthesis.md. The
+// synthesizer's house style varies — some files lead with "# Synthesis —
+// <ts>" then a paragraph, others lead with a real title. We want the
+// first meaningful prose, not the boilerplate header, so we take the
+// first non-trivial paragraph after any leading h1 and use it as the
+// snippet; the headline is the leading h1 itself (or the topic, upstream).
+function synthesisPreview(md) {
+  const lines = String(md).split(/\r?\n/);
+  let headline = '';
+  let snippet = '';
+  let i = 0;
+  // Skip blank leading lines.
+  while (i < lines.length && !lines[i].trim()) i++;
+  // First h1 becomes the headline, if present.
+  if (i < lines.length && /^# /.test(lines[i])) {
+    headline = lines[i].replace(/^#\s+/, '').trim();
+    i++;
+  }
+  // Walk paragraphs until we find one with real prose (skip h2/h3,
+  // bullet lists, code fences, hr's, boilerplate "# Synthesis — TS").
+  while (i < lines.length) {
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (i >= lines.length) break;
+    const para = [];
+    while (i < lines.length && lines[i].trim()) {
+      para.push(lines[i]);
+      i++;
+    }
+    const block = para.join(' ').trim();
+    const first = para[0]?.trim() || '';
+    const isHeading = /^#{1,6}\s/.test(first);
+    const isList = /^[-*+]\s|^\d+\.\s/.test(first);
+    const isFence = /^```/.test(first);
+    const isHr = /^[-_*]{3,}$/.test(first);
+    if (!isHeading && !isList && !isFence && !isHr && block.length > 40) {
+      snippet = block.replace(/\s+/g, ' ');
+      break;
+    }
+  }
+  // Headline fallback — if the h1 was just "Synthesis — <ts>", drop it
+  // so the row falls back to the topic. (The topic is more informative
+  // than a timestamp the user can already see on the row.)
+  if (/^Synthesis\b[\s—-]/i.test(headline)) headline = '';
+  return { headline, snippet: snippet.slice(0, 280) };
+}
+
 async function getRun(ts) {
   const m = await safeRead(path.join(DIGEST, ts, 'manifest.json'));
   if (!m) return null;
@@ -1682,6 +1745,7 @@ function summarizeCodexEvent(evt, ctx) {
           agent_label: label,
           agent_name: null,
           label,
+          ready: false,
         }));
       } else if (completed && tool === 'spawn_agent') {
         const ids = item.receiver_thread_ids || [];
@@ -2192,14 +2256,11 @@ async function getRehearsalProjection(body) {
   }
 
   let safeTopic = (body.topic || '').trim() || 'skills-hunt';
-  // Mirror startRun's BACKEND= prefix strip — the rehearsed projection
-  // should reflect what the launcher will see, not the raw text.
-  let searchBackend = '';
-  const backendPrefix = /^BACKEND=(web|github|hybrid)\s*:\s*/i.exec(safeTopic);
-  if (backendPrefix) {
-    searchBackend = backendPrefix[1].toLowerCase();
-    safeTopic = safeTopic.slice(backendPrefix[0].length).trim() || 'skills-hunt';
-  }
+  // Mirror startRun's route resolution — rehearsal should show what the
+  // launcher will actually do, including auto-classification.
+  const route = resolveTopicRoute(safeTopic);
+  safeTopic = route.topic;
+  const searchBackend = route.backend;
   const safeDepth  = ['quick', 'standard', 'deep'].includes(body.depth)   ? body.depth   : 'standard';
   const safePreset = ['light', 'balanced', 'heavy'].includes(body.preset) ? body.preset  : 'balanced';
 
@@ -2411,6 +2472,7 @@ async function getRehearsalProjection(body) {
       backend: safeBackend,
       models: resolvedModels,
       searchBackend: searchBackend || null,
+      route: publicRoute(route),
       costCapUsd: requestedCostCap,
     },
     phases,
@@ -2561,15 +2623,42 @@ async function getCloserInsights(runId) {
   // headline, a second optional one keeps the closer compact (the
   // brief caps at 3 insights total; this entry is itself one of the 3).
   try {
+    const candidateRowsRaw = await safeRead(path.join(DIGEST, runId, 'candidates.ndjson'));
+    const candidateCountByScout = new Map();
+    if (candidateRowsRaw) {
+      for (const line of candidateRowsRaw.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line);
+          if (!row?.scout_id) continue;
+          const count = Array.isArray(row.payload)
+            ? row.payload.filter((c) => c && typeof c === 'object').length
+            : 0;
+          candidateCountByScout.set(row.scout_id, count);
+        } catch {}
+      }
+    }
     const queries = manifest.queries || [];
     if (queries.length > 0) {
       const missed = queries
-        .filter((q) => q && q.scout_id && (Number(q.promotions) || 0) === 0)
+        .filter((q) => {
+          if (!q?.scout_id) return false;
+          const returned = candidateCountByScout.has(q.scout_id)
+            ? candidateCountByScout.get(q.scout_id)
+            : Number.isFinite(Number(q.candidates_returned))
+              ? Number(q.candidates_returned)
+              : null;
+          if (returned != null) return returned === 0;
+          return (Number(q.promotions) || 0) === 0;
+        })
         .map((q) => ({
           scout_id: q.scout_id,
           query: q.query || null,
           flavor: q.flavor || null,
           profile: q.profile || null,
+          candidates_returned: candidateCountByScout.has(q.scout_id)
+            ? candidateCountByScout.get(q.scout_id)
+            : q.candidates_returned ?? null,
         }));
       // Only surface the insight when at least one scout missed; an
       // empty array is more cognitive load than signal.
@@ -2891,6 +2980,29 @@ function resolveCodexCommand() {
   return path.join(process.env.HOME || '', '.local', 'bin', 'codex');
 }
 
+function normalizeToolPath(rawPath = process.env.PATH || '') {
+  const home = process.env.HOME || '';
+  const candidates = [
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+    '/Applications/Codex.app/Contents/Resources',
+    home && path.join(home, '.local', 'bin'),
+    home && path.join(home, '.volta', 'bin'),
+    home && path.join(home, '.bun', 'bin'),
+    home && path.join(home, 'Library', 'pnpm'),
+  ].filter(Boolean);
+  const parts = String(rawPath || '')
+    .split(':')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return [...new Set([...candidates, ...parts])].join(':');
+}
+
 function applyPromptReplacements(template, replacements) {
   let prompt = template;
   for (const [key, value] of Object.entries(replacements)) {
@@ -2975,16 +3087,27 @@ function buildCodexLaunch(prompt, { orchestratorPair }) {
   };
 }
 
-// Recoverable-noise classifier (Session 2 feature 5). Some stderr lines
-// signal "we tried something and the framework recovered" — they're
-// recoverable, the run keeps going, and they don't affect any user
-// outcome. The panel demotes them into a quiet inline summary so the
-// real-error channel stays loud. The bar for "transient" is high:
-// the orchestrator must have continued past the warning. Anything that
-// might mean the run is degraded stays as ERROR.
-const TRANSIENT_STDERR_PATTERNS = [
-  // Codex: a local skill file had broken/unsupported frontmatter.
+// Stderr-line classifier (Session 2 feature 5, extended).
+//
+// Three classes, picked top-down:
+//   1. SUPPRESSED  — lines the user can't act on AND that fire dozens
+//      of times per run. Dropped before they ever reach the terminal.
+//      Codex's "failed to load skill" pre-flight is the canonical case:
+//      Codex tries to load every SKILL.md under ~/.codex/skills/ and
+//      ~/Dev/skills/ on every session start AND every sub-agent spawn
+//      (so ~10 noise lines × every scout). The rejected skills never
+//      enter the model context — they cost zero tokens — but they
+//      drown out the actual run signal. Truly useless for the captain.
+//   2. TRANSIENT   — recoverable warnings: the run kept going, the user
+//      probably doesn't need them, but they're rare enough to keep as a
+//      quiet inline notice in case of debugging.
+//   3. ERROR       — everything else. The real-error channel stays loud.
+const SUPPRESSED_STDERR_PATTERNS = [
+  // Codex local skill-loading pre-flight noise. Fires per session and
+  // per sub-agent spawn — 10+ lines × every scout = wall of irrelevance.
   /codex_core::session: failed to load skill/i,
+];
+const TRANSIENT_STDERR_PATTERNS = [
   // Cache TTL renewal failures bubble up from a few different tools.
   /cache.{0,8}TTL/i,
   /failed to renew cache/i,
@@ -2992,6 +3115,9 @@ const TRANSIENT_STDERR_PATTERNS = [
   // remaining skills).
   /skipping skill .* (invalid|unsupported)/i,
 ];
+function isSuppressedStderr(text) {
+  return SUPPRESSED_STDERR_PATTERNS.some((re) => re.test(text));
+}
 function isTransientStderr(text) {
   return TRANSIENT_STDERR_PATTERNS.some((re) => re.test(text));
 }
@@ -2999,6 +3125,9 @@ function isTransientStderr(text) {
 function summarizeStderrLine(line, backend, run) {
   const text = line.trim();
   if (!text) return [];
+  // Drop fully-suppressed noise before any backend-specific branches —
+  // these lines don't deserve even a quiet notice slot.
+  if (isSuppressedStderr(text)) return [];
   if (backend === 'codex') {
     if (text === 'Reading additional input from stdin...') return [];
     if (/nul byte found|NUL byte|CreateProcess.*Rejected/i.test(text)) {
@@ -3142,11 +3271,117 @@ async function routeUsageToBudget(backend, usage, runState) {
   await refreshBudgetMarker(backend, runState);
 }
 
+function normalizeSearchBackend(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return ['github', 'web', 'hybrid'].includes(v) ? v : null;
+}
+
+function publicRoute(route) {
+  if (!route) return null;
+  return {
+    mode: route.mode,
+    backend: route.backend,
+    profile: route.profile || null,
+    confidence: route.confidence ?? null,
+    signals_matched: route.signals_matched || [],
+    fallback_reason: route.fallback_reason || null,
+    reason: route.reason || null,
+  };
+}
+
+function manualRoute(topic, backend, reason) {
+  return {
+    topic,
+    mode: 'manual',
+    backend,
+    profile: null,
+    confidence: null,
+    signals_matched: [],
+    fallback_reason: null,
+    reason,
+  };
+}
+
+function classifyTopicWithHuntTools(topic) {
+  const huntToolsBin = path.join(ROOT, 'scripts', 'hunt-tools.mjs');
+  const result = spawnSync('node', [huntToolsBin, 'classify-topic', '--topic', topic], {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf-8',
+  });
+  if (result.status !== 0) {
+    const msg = (result.stderr || result.stdout || '').trim() || `exit ${result.status}`;
+    return {
+      backend: 'github',
+      profile: 'skills',
+      confidence: 0.45,
+      signals_matched: ['classifier-error'],
+      fallback_reason: `classifier_failed:${msg.split('\n')[0].slice(0, 120)}`,
+    };
+  }
+  try {
+    const route = JSON.parse(result.stdout);
+    const backend = normalizeSearchBackend(route.backend) || 'github';
+    return {
+      backend,
+      profile: route.profile || (backend === 'web' ? 'domain-content' : 'skills'),
+      confidence: Number.isFinite(Number(route.confidence)) ? Number(route.confidence) : null,
+      signals_matched: Array.isArray(route.signals_matched) ? route.signals_matched : [],
+      fallback_reason: route.fallback_reason || null,
+    };
+  } catch (err) {
+    return {
+      backend: 'github',
+      profile: 'skills',
+      confidence: 0.45,
+      signals_matched: ['classifier-parse-error'],
+      fallback_reason: `classifier_parse_failed:${err.message}`,
+    };
+  }
+}
+
+function resolveTopicRoute(rawTopic) {
+  let topic = (rawTopic || '').trim() || 'skills-hunt';
+  const backendPrefix = /^BACKEND=(web|github|hybrid)\s*:\s*/i.exec(topic);
+  if (backendPrefix) {
+    const backend = backendPrefix[1].toLowerCase();
+    topic = topic.slice(backendPrefix[0].length).trim() || 'skills-hunt';
+    return manualRoute(topic, backend, `BACKEND=${backend} prefix`);
+  }
+
+  const envBackend = normalizeSearchBackend(process.env.REPO_HUNTER_SEARCH_BACKEND);
+  if (envBackend) {
+    return manualRoute(topic, envBackend, 'REPO_HUNTER_SEARCH_BACKEND env');
+  }
+
+  const classified = classifyTopicWithHuntTools(topic);
+  return {
+    topic,
+    mode: 'auto',
+    reason: 'classify-topic',
+    ...classified,
+  };
+}
+
+function routeNoticeText(route) {
+  if (!route) return '';
+  if (route.mode === 'manual') {
+    return `Manually routed: ${route.backend}${route.reason ? ` (${route.reason})` : ''}`;
+  }
+  const label = `${route.backend}${route.profile ? ` + ${route.profile}` : ''}`;
+  if (route.fallback_reason === 'low_confidence_default') {
+    return `Auto-routed: ${label} (low confidence; fallback)`;
+  }
+  const confidence = route.confidence != null ? `, confidence ${Number(route.confidence).toFixed(2)}` : '';
+  const low = route.confidence != null && Number(route.confidence) < 0.75 ? 'low confidence, ' : '';
+  return `Auto-routed: ${label} (${low}${confidence.replace(/^, /, '')})`;
+}
+
 // Pre-compile assignments for web/hybrid runs. Spawns hunt-tools.mjs
 // synchronously so the orchestrator child boots with a ready assignments.json.
 // Keeps backend selection out of the model's hands. Throws on failure so
 // the caller can decide whether to fall back to the orchestrator-driven path.
-async function precompileAssignments(runId, { searchBackend, topic, depth, preset, backend }) {
+async function precompileAssignments(runId, { searchBackend, routeProfile, topic, depth, preset, backend }) {
   const runDir = path.join(ROOT, 'digest', 'runs', runId);
   await fs.mkdir(runDir, { recursive: true });
   const huntToolsBin = path.join(ROOT, 'scripts', 'hunt-tools.mjs');
@@ -3167,15 +3402,17 @@ async function precompileAssignments(runId, { searchBackend, topic, depth, prese
     return result.stdout.trim();
   };
 
+  const profileArgs = routeProfile ? ['--profile', routeProfile] : [];
+
   if (searchBackend === 'web') {
-    runHuntTool('compile-assignments-web');
+    runHuntTool('compile-assignments-web', profileArgs);
   } else if (searchBackend === 'hybrid') {
     // Hybrid: 3 web + 2 github, web first because web is the typical
     // primary intent when a hybrid backend is chosen explicitly.
-    runHuntTool('compile-assignments-web');
+    runHuntTool('compile-assignments-web', profileArgs);
     const webPath = path.join(runDir, 'assignments.json');
     const webJson = await fs.readFile(webPath, 'utf-8');
-    runHuntTool('compile-assignments');
+    runHuntTool('compile-assignments', profileArgs);
     const ghJson = await fs.readFile(webPath, 'utf-8');
     const web = JSON.parse(webJson);
     const gh = JSON.parse(ghJson);
@@ -3211,18 +3448,13 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
   const safeDepth   = ['quick', 'standard', 'deep'].includes(depth)   ? depth   : 'standard';
   const safePreset  = ['light', 'balanced', 'heavy'].includes(preset) ? preset  : 'balanced';
 
-  // BACKEND= prefix on the topic is the documented launcher-side hook
-  // for choosing the search backend (see orchestrator/hunt.md, "Search
-  // backend dispatch (v3.2)"). Strip the prefix from the topic and
-  // export REPO_HUNTER_SEARCH_BACKEND so the orchestrator picks the
-  // right compile-assignments command without having to re-parse the
-  // topic string itself.
-  let searchBackend = '';
-  const backendPrefix = /^BACKEND=(web|github|hybrid)\s*:\s*/i.exec(safeTopic);
-  if (backendPrefix) {
-    searchBackend = backendPrefix[1].toLowerCase();
-    safeTopic = safeTopic.slice(backendPrefix[0].length).trim() || 'skills-hunt';
-  }
+  // Resolve the search route before any assignment work. Manual routes
+  // (`BACKEND=...:` or REPO_HUNTER_SEARCH_BACKEND) skip the classifier;
+  // ordinary launches call `hunt-tools classify-topic` and carry the
+  // chosen backend/profile through env + precompile.
+  const route = resolveTopicRoute(safeTopic);
+  safeTopic = route.topic;
+  const searchBackend = route.backend;
 
   // v2 budget split — scout pool + reserved synth pool + finish-in-flight
   // buffer. Per-role model picker (Step 2.2) feeds into `models`; legacy
@@ -3281,6 +3513,7 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     try {
       await precompileAssignments(runId, {
         searchBackend,
+        routeProfile: route.profile,
         topic: safeTopic,
         depth: safeDepth,
         preset: safePreset,
@@ -3318,6 +3551,7 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
   const startedAt = new Date().toISOString();
   const childEnv = {
     ...process.env,
+    PATH: normalizeToolPath(process.env.PATH),
     REPO_HUNTER_RUN_TS: runId,
     // Server-driven synthesis is the v2 default for Claude — the
     // orchestrator skips its inline synth subagent and exits after
@@ -3325,7 +3559,12 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     // child against the reserved synth pool. Codex still runs synth
     // inline today (Phase 4 will split that path too).
     REPO_HUNTER_SYNTH_VIA_SERVER: safeBackend === 'claude' ? '1' : '',
-    ...(searchBackend ? { REPO_HUNTER_SEARCH_BACKEND: searchBackend } : {}),
+    REPO_HUNTER_SEARCH_BACKEND: searchBackend,
+    REPO_HUNTER_ROUTE_MODE: route.mode,
+    ...(route.profile ? { REPO_HUNTER_ROUTE_PROFILE: route.profile } : {}),
+    ...(route.confidence != null ? { REPO_HUNTER_ROUTE_CONFIDENCE: String(route.confidence) } : {}),
+    ...(route.fallback_reason ? { REPO_HUNTER_ROUTE_FALLBACK: route.fallback_reason } : {}),
+    ...(route.signals_matched?.length ? { REPO_HUNTER_ROUTE_SIGNALS: route.signals_matched.join('|') } : {}),
     ...(assignmentsPrecompiled ? { REPO_HUNTER_ASSIGNMENTS_PRECOMPILED: '1' } : {}),
   };
   const child = spawn(launch.command, launch.args, {
@@ -3348,6 +3587,7 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
       backend: safeBackend,
       model: launch.modelLabel,
       models: roleModels,
+      route: publicRoute(route),
     },
     startedAt,
     pid: child.pid,
@@ -3435,6 +3675,14 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     preset: safePreset,
     model: launch.modelLabel,
     models: roleModels,
+    route: publicRoute(route),
+  }));
+
+  emitEvent(safeBackend, makeEvent(EV.NOTICE, {
+    severity: route.mode === 'auto' && route.fallback_reason ? 'warn' : 'info',
+    source: 'routing',
+    text: routeNoticeText(route),
+    route: publicRoute(route),
   }));
 
   // Phase polling: state.json is the authoritative phase source. Watch for
@@ -4283,11 +4531,20 @@ function pickSourceKey(c) {
   // Mirrors scripts/search-tool.mjs:deriveSourceKey — the canonical key
   // that ends up on gem.source_key once final_eval runs. The chip-click
   // handler queries `.gem-card[data-source-key="..."]`, so any other
-  // shape will silently miss every card. Two canonical shapes:
+  // shape will silently miss every card. Canonical shapes:
+  //   - domain gem  → `domain:<ascii-fqdn>`
   //   - repo present → `${repo}:${path || '.repo'}`
   //   - no repo     → null  (chip click degrades to log-row scroll only)
   // The bare `owner/repo` form is deliberately not emitted any more — it
   // was the symptom that prompted this fix.
+  const domain = deriveSourceKey({
+    profile: c.profile,
+    domain: c.domain,
+    ascii_domain: c.ascii_domain,
+    display_domain: c.display_domain,
+    title: c.title,
+  });
+  if (domain?.startsWith('domain:')) return domain;
   const repo = pickCanonicalRepo(c);
   if (!repo) return null;
   const p = typeof c.path === 'string' && c.path.trim() ? c.path.trim() : '.repo';
@@ -4347,6 +4604,9 @@ const server = http.createServer(async (req, res) => {
 
     if (u.pathname === '/api/runs') {
       return send(res, 200, await listRuns());
+    }
+    if (u.pathname === '/api/home') {
+      return send(res, 200, await listHome());
     }
     if (u.pathname === '/api/model-options' && req.method === 'GET') {
       // Picker registry — frontend hydrates the role selects + preset
@@ -4778,7 +5038,22 @@ const server = http.createServer(async (req, res) => {
     const stat = await fs.stat(localPath).catch(() => null);
     if (!stat || stat.isDirectory()) return send(res, 404, { error: 'not found' });
     const ct = STATIC_TYPES[path.extname(localPath)] || 'application/octet-stream';
-    return send(res, 200, await fs.readFile(localPath, 'utf-8'), ct);
+    let body = await fs.readFile(localPath, 'utf-8');
+    // index.html: stamp app.js / style.css references with mtime so any
+    // disk edit forces WKWebView to re-fetch. Without this, the dock app
+    // keeps running JS/CSS that was loaded at launch even after the
+    // underlying files change — a quiet trap when iterating on the UI.
+    if (requested === '/index.html') {
+      const stamp = async (rel) => {
+        const s = await fs.stat(path.join(VIEWER, rel)).catch(() => null);
+        return s ? Math.floor(s.mtimeMs).toString(36) : Date.now().toString(36);
+      };
+      const v = await Promise.all([stamp('app.js'), stamp('style.css')]);
+      body = body
+        .replace(/href="\/style\.css"/g, `href="/style.css?v=${v[1]}"`)
+        .replace(/src="\/app\.js"/g, `src="/app.js?v=${v[0]}"`);
+    }
+    return send(res, 200, body, ct);
   } catch (e) {
     console.error(e);
     send(res, 500, { error: e.message });

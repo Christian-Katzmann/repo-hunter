@@ -3,6 +3,8 @@ desktop/
 assets/icons/
 state/findings.db
 state/findings.db-*
+state/findings.db.*
+state/app.db
 state/in-progress.json
 state/prompt-snapshots/
 digest/runs/
@@ -19,4 +21,5 @@ digest/runs/
 /[0-9][0-9]
 /[0-9][0-9][0-9]
 /[0-9][0-9][0-9][0-9]
+/[0-9][0-9][0-9][0-9][0-9]
 /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]

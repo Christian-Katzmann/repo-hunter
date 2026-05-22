@@ -6,9 +6,9 @@
   <title>repo-hunter</title>
   <link rel="stylesheet" href="/style.css">
 </head>
-<body data-mode="hunts" data-notepad="on">
+<body data-mode="hunts" data-notepad="on" data-page="home">
   <header>
-    <div class="brand">repo-hunter</div>
+    <button class="brand" id="home-link" type="button" title="Inbox">repo-hunter</button>
     <nav class="mode-toggle" aria-label="Mode">
       <button id="mode-hunts" class="active">hunts</button>
       <button id="mode-ideas">ideas</button>
@@ -38,6 +38,82 @@
       </svg>
     </button>
   </header>
+
+  <!--
+    Delete-confirm modal for inbox rows. Centered dialog with title,
+    description, Cancel + red Delete buttons. Inherits .modal styling
+    from the existing new-run modal so the dark-card chrome is shared.
+  -->
+  <dialog id="home-delete-modal" class="modal home-delete-modal" aria-labelledby="home-delete-title">
+    <div class="modal-header">
+      <h2 id="home-delete-title">Delete this hunt?</h2>
+      <button type="button" class="modal-close" data-close aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="home-delete-target" id="home-delete-target"></p>
+      <p class="home-delete-explain" id="home-delete-explain"></p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="ghost" data-close>Cancel</button>
+      <button type="button" id="home-delete-confirm" class="danger-cta">Delete hunt</button>
+    </div>
+    <div class="home-delete-footnote">This action is permanent.</div>
+  </dialog>
+
+  <!--
+    Home page — Gmail-style inbox of runs. Left pane is the list (one
+    row per run); right pane is the reader showing the selected run's
+    synthesis with a "Go to hunt" CTA that takes you into the run
+    viewer. Sits alongside <main>; body[data-page] decides which is
+    visible. Default landing view on app open.
+  -->
+  <section id="home" class="home" aria-label="Inbox">
+    <aside class="home-list-pane" aria-label="Runs">
+      <div class="home-bar">
+        <div class="home-search">
+          <svg class="home-search-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <line x1="16" y1="16" x2="20.5" y2="20.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <input id="home-search-input" type="search" placeholder="Search runs…" autocomplete="off" spellcheck="false">
+        </div>
+        <button id="home-new-run" class="cta" type="button" title="Start a new hunt">+</button>
+      </div>
+      <ol id="home-list" class="home-list" aria-label="Runs"></ol>
+      <div id="home-empty" class="home-empty" hidden></div>
+    </aside>
+    <section class="home-reader-pane" aria-label="Synthesis">
+      <div id="home-reader-empty" class="home-reader-empty">
+        <div class="home-reader-empty-title">Select a run</div>
+        <div class="home-reader-empty-hint">Pick a synthesis on the left to read it here.</div>
+      </div>
+      <article id="home-reader" class="home-reader" hidden>
+        <div class="home-reader-header">
+          <div class="home-reader-meta">
+            <button id="home-reader-topic" class="home-reader-topic" type="button"
+                    aria-expanded="false" aria-controls="home-reader-prompt"
+                    title="Show the full prompt">
+              <span id="home-reader-topic-text" class="home-reader-topic-text"></span>
+              <svg class="home-reader-topic-caret" viewBox="0 0 12 12" width="9" height="9" aria-hidden="true">
+                <path d="M3 4.5 L6 7.5 L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <span id="home-reader-time" class="home-reader-time"></span>
+          </div>
+          <pre id="home-reader-prompt" class="home-reader-prompt" hidden></pre>
+          <h1 id="home-reader-title" class="home-reader-title"></h1>
+          <div class="home-reader-stats">
+            <span id="home-reader-gems" class="home-reader-gems"></span>
+            <span id="home-reader-backend" class="home-reader-backend"></span>
+          </div>
+          <div class="home-reader-actions">
+            <button id="home-reader-open" class="cta" type="button">Go to hunt →</button>
+          </div>
+        </div>
+        <div id="home-reader-body" class="home-reader-body markdown-body"></div>
+      </article>
+    </section>
+  </section>
 
   <main>
     <aside id="gem-list" aria-label="Gems"></aside>
@@ -142,6 +218,16 @@
           <button type="button" class="run-panel-density-btn" data-density="comfortable" title="Comfortable — 12px / 1.5 line height">comfortable</button>
           <button type="button" class="run-panel-density-btn" data-density="compact" title="Compact — 10px / 1.3 line height">compact</button>
         </div>
+        <!--
+          Frame toggle — binary "just the log" mode. When pressed, hides
+          the phase ribbon, scrubber, status row, scout roster, top-finds
+          rail, chip strip, recent strip, filter bar, and pin bar — leaving
+          only the top bar and the log itself. The error tray and closer
+          card stay visible (signal, not chrome). Persists per-backend.
+        -->
+        <button type="button" class="ghost run-panel-frame-toggle"
+          aria-pressed="false"
+          title="Outputs only — hide phase ribbon, scout roster, status, and other chrome">log only</button>
         <div class="run-log-find" role="search" aria-label="Find in visible log">
           <input class="run-log-find-input" type="search" placeholder="find log"
             autocomplete="off" spellcheck="false" aria-label="Find in visible log rows"
@@ -312,6 +398,12 @@
       </div>
       <div class="run-panel-closer" hidden></div>
     </div>
+    <!--
+      Inter-panel split handle. Visible only when BOTH backends are
+      mounted AND neither is collapsed (set by syncSplitHandle in app.js).
+      Drag to give one backend more vertical room than the other.
+    -->
+    <div class="run-panel-split-handle" role="separator" aria-orientation="horizontal" aria-label="Resize between Claude and Codex" title="Drag to resize between Claude and Codex"></div>
     <div class="run-panel" data-backend="codex" hidden>
       <div class="run-panel-bar">
         <span class="run-panel-backend">codex</span>
@@ -329,6 +421,16 @@
           <button type="button" class="run-panel-density-btn" data-density="comfortable" title="Comfortable — 12px / 1.5 line height">comfortable</button>
           <button type="button" class="run-panel-density-btn" data-density="compact" title="Compact — 10px / 1.3 line height">compact</button>
         </div>
+        <!--
+          Frame toggle — binary "just the log" mode. When pressed, hides
+          the phase ribbon, scrubber, status row, scout roster, top-finds
+          rail, chip strip, recent strip, filter bar, and pin bar — leaving
+          only the top bar and the log itself. The error tray and closer
+          card stay visible (signal, not chrome). Persists per-backend.
+        -->
+        <button type="button" class="ghost run-panel-frame-toggle"
+          aria-pressed="false"
+          title="Outputs only — hide phase ribbon, scout roster, status, and other chrome">log only</button>
         <div class="run-log-find" role="search" aria-label="Find in visible log">
           <input class="run-log-find-input" type="search" placeholder="find log"
             autocomplete="off" spellcheck="false" aria-label="Find in visible log rows"

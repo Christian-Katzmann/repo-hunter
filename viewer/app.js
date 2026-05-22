@@ -111,26 +111,12 @@ async function loadRuns() {
   state.runs = await api('/api/runs');
   if (!state.runs.length) {
     renderRunPickerEmpty();
-    $('#gem-list').innerHTML = `<div class="empty">No runs in <code>digest/runs/</code> yet.<br><br>Click <strong>+ new run</strong> above to start a budget-capped hunt from the viewer.</div>`;
     return;
   }
   renderRunPicker(state.runs);
-  // Initial load: prefer the newest *complete* run as default. Incomplete or
-  // in-progress runs are still in the dropdown but shouldn't be the landing
-  // view — falling into them out of the gate gives a "the app looks broken"
-  // first impression. If every run is incomplete, fall back to the first.
-  //
-  // We hydrate the gem list (manifest + synthesis), but not the bottom
-  // run panel — opening a fresh tab into yesterday's log wall is jarring
-  // and reads as "the hunt is still running" when it isn't. The panel
-  // only comes up live for an in-progress run (via SSE) or when the user
-  // explicitly picks a run from the dropdown.
-  const firstComplete =
-    state.runs.find((r) => !r.incomplete && !r.in_progress) || state.runs[0];
-  await loadRun(firstComplete.timestamp, {
-    autoSynthesis: false,
-    hydrateHistoricalPanel: false,
-  });
+  // Default landing view is the inbox (home). The run picker is still
+  // populated so clicking into a run from the inbox lands in a wired-up
+  // viewer — we just don't auto-open the latest run on boot.
 }
 
 // ─── run picker (custom combobox) ─────────────────────
@@ -236,26 +222,13 @@ function renderRunPicker(runs) {
     opt.setAttribute('role', 'option');
     opt.tabIndex = -1;
     opt.innerHTML = buildRunOptionHTML(r);
-
-    // Trash button: stopPropagation so clicking it doesn't also select
-    // the row underneath. Confirm before deleting since this is destructive.
-    const delBtn = opt.querySelector('.run-option-delete');
-    if (delBtn) {
-      delBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        await deleteRunFromPicker(r);
-      });
-    }
-
-    opt.addEventListener('click', () => {
-      setRunPickerValue(r.timestamp);
-      closeRunPicker();
-      $('#run-picker').dispatchEvent(new CustomEvent('run-change', {
-        detail: { value: r.timestamp },
-      }));
-    });
     popover.appendChild(opt);
   }
+  // Click handling lives on the popover (delegated) — wired once in
+  // wireRunPicker(). Per-row listeners caused subtle bugs where a click
+  // on the small trash icon could land between strokes / on a path with
+  // pointer-events:visiblePainted, miss the button's listener, bubble to
+  // the row, and silently select the run instead of deleting it.
 }
 
 async function deleteRunFromPicker(r) {
@@ -345,6 +318,28 @@ function wireRunPicker() {
   const popover = $('#run-picker-popover');
   const picker  = $('#run-picker');
 
+  // Delegated click handler — covers both row-select and trash-delete.
+  // One listener, attached once, survives every renderRunPicker() repaint.
+  // Trash check runs FIRST so a click on the icon (even between SVG
+  // strokes) can't accidentally fall through to row-select.
+  popover.addEventListener('click', async (e) => {
+    const delBtn = e.target.closest('.run-option-delete');
+    if (delBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const ts = delBtn.dataset.ts;
+      const r = state.runs.find((x) => x.timestamp === ts);
+      if (r) await deleteRunFromPicker(r);
+      return;
+    }
+    const row = e.target.closest('.run-option');
+    if (!row) return;
+    const ts = row.dataset.value;
+    setRunPickerValue(ts);
+    closeRunPicker();
+    picker.dispatchEvent(new CustomEvent('run-change', { detail: { value: ts } }));
+  });
+
   trigger.addEventListener('click', toggleRunPicker);
   trigger.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
@@ -387,6 +382,7 @@ function wireRunPicker() {
 }
 
 async function loadRun(ts, { autoSynthesis = true, hydrateHistoricalPanel = true } = {}) {
+  enterRunView();
   setRunPickerValue(ts);
   state.currentRunId = ts;
   // Special states: in-progress runs render the live panel and findings
@@ -2358,6 +2354,7 @@ const runPanelEls = (() => {
       rejoin:      el.querySelector('.run-log-rejoin'),
       layerToggle: el.querySelector('.log-layer-toggle'),
       densityToggle: el.querySelector('.run-panel-density-toggle'),
+      frameToggle: el.querySelector('.run-panel-frame-toggle'),
       find:        el.querySelector('.run-log-find'),
       findInput:   el.querySelector('.run-log-find-input'),
       findCount:   el.querySelector('.run-log-find-count'),
@@ -3091,6 +3088,26 @@ $('#new-run-form').addEventListener('submit', async (e) => {
       startedAt: data.startedAt || null,
       costCapUsd: data.costCapUsd ?? costCapUsd,
     });
+    // Navigate the main page to the freshly-launched run so the user
+    // lands on the right page immediately instead of staring at the
+    // previous hunt's gems. The server adds the new run to /api/runs
+    // with in_progress:true (viewer/server.mjs:132+), and loadRun()
+    // detects that flag and renders the "Hunt in progress, watch the
+    // panel" template — no gems yet, no synthesis yet, just the right
+    // shell for the user to wait inside. hydrateHistoricalPanel:false
+    // protects the live panel mount we just did above from being
+    // overwritten by the historical-mode hydrate cascade.
+    if (data.runId) {
+      try {
+        state.runs = await api('/api/runs');
+        renderRunPicker(state.runs);
+        await loadRun(data.runId, { autoSynthesis: false, hydrateHistoricalPanel: false });
+      } catch (e) {
+        // The SSE stream still works even if this navigation fails —
+        // don't block the user; log so a regression surfaces in devtools.
+        console.warn('post-start navigation failed:', e?.message || e);
+      }
+    }
   } finally {
     submit.disabled = false;
     submit.textContent = 'start hunt';
@@ -3439,6 +3456,39 @@ function setLogDensity(backend, density, opts = {}) {
   }
   if (!opts.skipPersist) {
     try { localStorage.setItem(LOG_DENSITY_KEY_PREFIX + backend, density); } catch {}
+  }
+}
+
+// ─── Frame toggle ("log only" mode) ───────────────────────────────────
+//
+// Binary: 'default' shows every layer (ribbon, scrubber, status, roster,
+// rail, chips, recent, filter, pin-bar); 'minimal' hides all of them
+// via a CSS rule on [data-frame="minimal"], leaving only the top bar
+// and the log. The error tray and closer card stay visible — they're
+// signal, not chrome. Per-backend localStorage so the choice survives
+// reloads independently for each backend.
+const LOG_FRAME_KEY_PREFIX = 'repo-hunter:log-frame:';
+const VALID_FRAMES = new Set(['default', 'minimal']);
+function readSavedLogFrame(backend, fallback = 'default') {
+  const def = VALID_FRAMES.has(fallback) ? fallback : 'default';
+  try {
+    const v = localStorage.getItem(LOG_FRAME_KEY_PREFIX + backend);
+    return VALID_FRAMES.has(v) ? v : def;
+  } catch {
+    return def;
+  }
+}
+function setLogFrame(backend, frame, opts = {}) {
+  if (!VALID_FRAMES.has(frame)) frame = 'default';
+  const els = runPanelEls[backend];
+  if (!els) return;
+  if (frame === 'minimal') els.root.dataset.frame = 'minimal';
+  else delete els.root.dataset.frame;
+  if (els.frameToggle) {
+    els.frameToggle.setAttribute('aria-pressed', String(frame === 'minimal'));
+  }
+  if (!opts.skipPersist) {
+    try { localStorage.setItem(LOG_FRAME_KEY_PREFIX + backend, frame); } catch {}
   }
 }
 // Update the rejoin chip's visibility and label. Hidden when at the
@@ -3831,6 +3881,18 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
         renderNoteworthyChip(backend);
       }
     }
+    // Re-evaluate the inter-panel split handle and wrapper height: a
+    // collapsed-collapsed pair shrinks the wrapper to fit, exposing the
+    // page underneath; a single expanded panel restores the saved height.
+    if (typeof syncSplitHandle === 'function') syncSplitHandle();
+    if (typeof syncRunPanelsHeight === 'function') syncRunPanelsHeight();
+  });
+  // Mirror the toggle on the CLAUDE/CODEX chip — clicking the model
+  // label is a far bigger affordance than landing on the small text
+  // button at the right end of the bar. Dispatching the click through
+  // the existing toggle handler keeps state-sync in one path.
+  els.root.querySelector('.run-panel-backend')?.addEventListener('click', () => {
+    els.toggle.click();
   });
 
   // Step 2.3 — noteworthy chip click: expand the panel and reset the count.
@@ -3842,6 +3904,8 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
     els.root.classList.remove('collapsed');
     els.toggle.textContent = 'collapse';
     renderNoteworthyChip(backend);
+    if (typeof syncSplitHandle === 'function') syncSplitHandle();
+    if (typeof syncRunPanelsHeight === 'function') syncRunPanelsHeight();
   });
 
   // Step 2.3 — cap-vital click: open an inline prompt to edit the soft cap
@@ -3926,6 +3990,14 @@ for (const [backend, els] of Object.entries(runPanelEls)) {
     });
   }
   setLogDensity(backend, readSavedLogDensity(backend), { skipPersist: true });
+
+  // ── frame toggle ("log only" mode) ──
+  // Binary toggle: click to flip between full chrome and log-only.
+  els.frameToggle?.addEventListener('click', () => {
+    const current = els.root.dataset.frame === 'minimal' ? 'minimal' : 'default';
+    setLogFrame(backend, current === 'minimal' ? 'default' : 'minimal');
+  });
+  setLogFrame(backend, readSavedLogFrame(backend), { skipPersist: true });
 
   // ── scout roster + top-finds rail collapse (Step 2.2) ──
   if (els.rosterToggle) {
@@ -4881,9 +4953,11 @@ function buildScoutSummaryRow(backend, ev, entry) {
 }
 
 function appendScoutSpawn(backend, ev, row) {
+  // Codex emits a pending spawn before it knows the real receiver thread id.
+  // The ready=true follow-up is the durable scout; rendering both produces
+  // duplicate "sent out" rows for a single logical scout.
   if (ev.payload?.ready === false) {
-    runPanelEls[backend]?.log?.appendChild(row);
-    return row;
+    return null;
   }
   const entry = scoutEntryFor(backend, ev);
   if (!entry) {
@@ -5162,6 +5236,13 @@ function appendEvent(backend, ev) {
 function syncRunPanelsWrapVisibility() {
   const anyVisible = Object.values(runPanelEls).some((els) => !els.root.hidden);
   runPanelsWrap.hidden = !anyVisible;
+  // The inter-panel split handle (Claude ↔ Codex) only makes sense when
+  // both backends are mounted and expanded. The wrapper-shrink rule
+  // kicks in when every visible panel is collapsed. Both helpers are
+  // defined later in the file — safe to call here because every
+  // mount/unmount routes through this single sync point.
+  if (typeof syncSplitHandle === 'function') syncSplitHandle();
+  if (typeof syncRunPanelsHeight === 'function') syncRunPanelsHeight();
 }
 
 // showRunPanel resets a panel for a brand-new run. Called both from SSE
@@ -7908,6 +7989,120 @@ const RUN_PANELS_HEIGHT_KEY = 'repo-hunter:run-panels-height';
   handle.addEventListener('pointercancel', finish);
 })();
 
+// ─── Inter-panel split (Claude ↔ Codex) ──────────────────────────────
+//
+// When BOTH backends are mounted AND neither is collapsed, a horizontal
+// drag handle sits between them. Dragging it pins Claude's height
+// (inline flex-basis) and lets Codex auto-fill the wrapper's remainder.
+// Persisted per-session in localStorage. Cleared the moment a panel
+// hides or collapses so the visible/expanded panel reclaims the full
+// wrapper without fighting an inline style override.
+const RUN_PANELS_SPLIT_KEY = 'repo-hunter:run-panels-split';
+
+function readSavedSplitHeight() {
+  try {
+    const raw = localStorage.getItem(RUN_PANELS_SPLIT_KEY);
+    if (!raw) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch { return null; }
+}
+
+function clearInlinePanelFlex() {
+  for (const key of Object.keys(runPanelEls)) {
+    runPanelEls[key]?.root?.style.removeProperty('flex');
+  }
+}
+
+// Called from showRunPanel, hideRunPanel, and the collapse toggle.
+// Single source of truth for "is the wrapper at its saved height, or
+// shrunk to fit collapsed bars?". When every visible panel is collapsed
+// the wrapper drops its fixed flex-basis (via the CSS data-attr rule)
+// so the page reclaims that vertical space — no empty void below the
+// last bar. The instant any panel expands, the rule lifts and the saved
+// --run-panels-h kicks back in.
+function syncRunPanelsHeight() {
+  const visible = Object.values(runPanelEls).filter((els) => !els.root.hidden);
+  const allCollapsed = visible.length > 0
+    && visible.every((els) => els.root.classList.contains('collapsed'));
+  if (allCollapsed) runPanelsWrap.dataset.allCollapsed = 'true';
+  else delete runPanelsWrap.dataset.allCollapsed;
+}
+
+// Called from showRunPanel, hideRunPanel, and the collapse toggle.
+// Single source of truth for "is the split-handle live?".
+function syncSplitHandle() {
+  const both = runPanelEls.claude && runPanelEls.codex
+    && !runPanelEls.claude.root.hidden
+    && !runPanelEls.codex.root.hidden;
+  const bothExpanded = both
+    && !runPanelEls.claude.root.classList.contains('collapsed')
+    && !runPanelEls.codex.root.classList.contains('collapsed');
+  if (bothExpanded) {
+    runPanelsWrap.dataset.split = 'active';
+    const saved = readSavedSplitHeight();
+    if (saved != null) {
+      const wrapH = runPanelsWrap.getBoundingClientRect().height;
+      // Clamp on restore — wrapper might have shrunk since last drag.
+      const clamped = Math.max(80, Math.min(wrapH - 88, saved));
+      runPanelEls.claude.root.style.flex = `0 0 ${clamped}px`;
+    }
+  } else {
+    delete runPanelsWrap.dataset.split;
+    // Fall back to flex:1 1 0 from CSS so the visible/expanded panel
+    // claims the full wrapper. Inline styles override class CSS, so
+    // explicitly clearing them is mandatory — otherwise a collapsed
+    // panel would stay pinned to its prior height.
+    clearInlinePanelFlex();
+  }
+}
+
+(function initRunPanelsSplit() {
+  const handle = runPanelsWrap.querySelector('.run-panel-split-handle');
+  if (!handle) return;
+
+  let startY = 0;
+  let startH = 0;
+  let dragging = false;
+
+  handle.addEventListener('pointerdown', (e) => {
+    const claudeRoot = runPanelEls.claude?.root;
+    if (!claudeRoot) return;
+    startY = e.clientY;
+    startH = claudeRoot.getBoundingClientRect().height;
+    dragging = true;
+    handle.classList.add('is-dragging');
+    handle.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging || !handle.hasPointerCapture(e.pointerId)) return;
+    const claudeRoot = runPanelEls.claude?.root;
+    if (!claudeRoot) return;
+    const wrap = runPanelsWrap.getBoundingClientRect();
+    const minH = 80;                 // keep Claude's bar visible
+    const maxH = wrap.height - 88;   // leave room for Codex's bar
+    const newH = Math.max(minH, Math.min(maxH, startH + (e.clientY - startY)));
+    claudeRoot.style.flex = `0 0 ${newH}px`;
+  });
+
+  const finish = (e) => {
+    if (!handle.hasPointerCapture(e.pointerId)) return;
+    handle.releasePointerCapture(e.pointerId);
+    handle.classList.remove('is-dragging');
+    document.body.style.userSelect = '';
+    dragging = false;
+    const claudeRoot = runPanelEls.claude?.root;
+    if (!claudeRoot) return;
+    const h = Math.round(claudeRoot.getBoundingClientRect().height);
+    if (h > 0) localStorage.setItem(RUN_PANELS_SPLIT_KEY, String(h));
+  };
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', finish);
+})();
+
 let sse = null;
 let sseReconnectTimer = null;
 let sseReconnectAttempt = 0;
@@ -8916,9 +9111,440 @@ const notepad = (() => {
   return { loadForGem, clear, flushPendingSave, toggle };
 })();
 
-loadRuns().catch((e) => {
-  $('#gem-list').innerHTML = `<div class="empty">Error: ${escapeHtml(e.message)}</div>`;
-});
+// ─── home / inbox ─────────────────────────────────────
+//
+// Inbox landing view. One row per run. The synthesis is the unit —
+// click a row to open the run viewer; click the brand to come back.
+// Read state lives in localStorage so the unread bold is meaningful
+// across sessions. Search filters across topic, nickname, headline,
+// and synthesis snippet on every keystroke.
+//
+// Page transitions are CSS-driven via body[data-page]; this module
+// just sets the attribute and renders the list.
+
+const HOME_READ_KEY = 'rh:home:read';
+
+function getReadSet() {
+  try {
+    const raw = localStorage.getItem(HOME_READ_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch { return new Set(); }
+}
+function markRead(ts) {
+  const set = getReadSet();
+  if (set.has(ts)) return;
+  set.add(ts);
+  try { localStorage.setItem(HOME_READ_KEY, JSON.stringify([...set])); } catch {}
+}
+
+function enterHome() {
+  document.body.dataset.page = 'home';
+  // Reset run-scoped selection so any background reconcile doesn't try
+  // to redraw a gem list that's not on screen.
+  state.currentRunId = null;
+  state.currentRun = null;
+  state.currentGem = null;
+  renderHome().catch((e) => {
+    const $empty = $('#home-empty');
+    $empty.hidden = false;
+    $empty.innerHTML = `<strong>Couldn't load runs</strong>${escapeHtml(e.message)}`;
+  });
+}
+
+function enterRunView() {
+  document.body.dataset.page = 'run';
+}
+
+// Headline picker. Synthesis headline wins; otherwise topic; otherwise
+// nickname; otherwise the raw timestamp. Keeps every row meaningful
+// even for older runs that pre-date the synthesizer's h1 convention.
+function homeHeadline(r) {
+  const h = r.preview?.headline?.trim();
+  if (h) return h;
+  if (r.topic) return r.topic;
+  if (r.nickname) return r.nickname;
+  return formatRunDate(r.timestamp);
+}
+
+// "Sender" — what shows in the topic column. Topic is the rich signal
+// (what was the hunt about); nickname is the friendly handle. Topics
+// can be very long, so we lean on the column's overflow-ellipsis.
+function homeTopic(r) {
+  if (r.in_progress) return 'in progress';
+  if (r.incomplete) return 'incomplete';
+  return r.nickname || (r.topic ? r.topic.split('—')[0].trim() : 'untitled');
+}
+
+function homeSnippet(r) {
+  if (r.in_progress) return 'scouts running…';
+  if (r.incomplete) return 'this run did not finish — open to see the log';
+  return r.preview?.snippet || '';
+}
+
+function homeGemBadge(r) {
+  if (r.in_progress || r.incomplete) return '';
+  const kept = r.gems_kept ?? 0;
+  const borderline = r.gems_borderline ?? 0;
+  const total = kept + borderline;
+  if (!total) return '<span class="home-gems">no gems</span>';
+  if (!borderline) return `<span class="home-gems"><strong>${kept}</strong> gems</span>`;
+  return `<span class="home-gems"><strong>${kept}</strong>+${borderline} gems</span>`;
+}
+
+function homeState(r) {
+  if (r.in_progress) return 'running';
+  if (r.incomplete) return 'incomplete';
+  return 'done';
+}
+
+function homeRowHTML(r, read) {
+  const state = homeState(r);
+  const headlineText = homeHeadline(r);
+  const label = escapeHtml(headlineText);
+  const ariaLabel = escapeHtml(
+    (r.nickname || headlineText).slice(0, 60).replace(/\s+\S*$/, '')
+  );
+  return `
+    <li class="home-row" role="button" tabindex="0"
+        data-ts="${escapeHtml(r.timestamp)}"
+        data-state="${state}"
+        data-read="${read ? 'true' : 'false'}">
+      <span class="home-dot" aria-hidden="true"></span>
+      <span class="home-topic">${escapeHtml(homeTopic(r))}</span>
+      <div class="home-body">
+        <div class="home-headline">${label}</div>
+        <div class="home-snippet">${escapeHtml(homeSnippet(r))}</div>
+      </div>
+      <div class="home-meta">
+        ${homeGemBadge(r)}
+        <span class="home-time">${escapeHtml(formatRunDate(r.timestamp))}</span>
+      </div>
+      <button class="home-row-delete" type="button" tabindex="-1"
+              data-ts="${escapeHtml(r.timestamp)}"
+              aria-label="Delete ${ariaLabel}"
+              title="Delete hunt">${SVG_TRASH}</button>
+    </li>
+  `;
+}
+
+function matchesHomeSearch(r, q) {
+  if (!q) return true;
+  const needle = q.toLowerCase();
+  const hay = [
+    r.topic, r.nickname, r.timestamp, r.backend,
+    r.preview?.headline, r.preview?.snippet,
+  ].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(needle);
+}
+
+let homeRuns = [];
+async function renderHome() {
+  homeRuns = await api('/api/home');
+  drawHome();
+  // Auto-open the top row's synthesis so the reader pane is never
+  // empty on a non-empty inbox. Preserves the user's selection if
+  // they've already picked a run during this session.
+  if (homeRuns.length) {
+    const target = selectedHomeTs && homeRuns.find((r) => r.timestamp === selectedHomeTs)
+      ? selectedHomeTs
+      : homeRuns[0].timestamp;
+    selectRunOnHome(target);
+  } else {
+    selectedHomeTs = null;
+    $('#home-reader').hidden = true;
+    $('#home-reader-empty').hidden = false;
+  }
+}
+
+function drawHome() {
+  const $list = $('#home-list');
+  const $empty = $('#home-empty');
+  const q = ($('#home-search-input')?.value || '').trim();
+  const readSet = getReadSet();
+  const filtered = homeRuns.filter((r) => matchesHomeSearch(r, q));
+  if (!homeRuns.length) {
+    $list.innerHTML = '';
+    $empty.hidden = false;
+    $empty.innerHTML = `
+      <strong>No runs yet</strong>
+      Start a hunt to see its synthesis here.
+    `;
+    return;
+  }
+  if (!filtered.length) {
+    $list.innerHTML = '';
+    $empty.hidden = false;
+    $empty.innerHTML = `
+      <strong>Nothing matches "${escapeHtml(q)}"</strong>
+      Try a topic word, a nickname, or part of a synthesis.
+    `;
+    return;
+  }
+  $empty.hidden = true;
+  $list.innerHTML = filtered.map((r) => homeRowHTML(r, readSet.has(r.timestamp))).join('');
+}
+
+function wireHome() {
+  $('#home-link')?.addEventListener('click', enterHome);
+  $('#home-new-run')?.addEventListener('click', () => {
+    // Reuse the existing new-run modal — header button is hidden on
+    // home, so this is the only path in from the inbox.
+    $('#new-run-btn')?.click();
+  });
+  const $search = $('#home-search-input');
+  if ($search) {
+    $search.addEventListener('input', () => {
+      drawHome();
+      // If the currently-selected run was filtered out, auto-select
+      // the top of the filtered list so the reader pane stays useful.
+      const stillVisible = $('#home-list')
+        ?.querySelector(`.home-row[data-ts="${selectedHomeTs}"]`);
+      if (!stillVisible) {
+        const first = $('#home-list')?.querySelector('.home-row');
+        if (first) selectRunOnHome(first.dataset.ts);
+      }
+    });
+    $search.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        $search.value = '';
+        drawHome();
+      }
+    });
+  }
+  $('#home-list')?.addEventListener('click', (e) => {
+    const del = e.target.closest('.home-row-delete');
+    if (del) {
+      e.stopPropagation();
+      deleteRunFromHome(del.dataset.ts);
+      return;
+    }
+    const row = e.target.closest('.home-row');
+    if (!row) return;
+    selectRunOnHome(row.dataset.ts);
+  });
+  $('#home-list')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const row = e.target.closest('.home-row');
+    if (!row) return;
+    e.preventDefault();
+    selectRunOnHome(row.dataset.ts);
+  });
+  // Reader pane CTA — takes the selected run into the hunt viewer.
+  $('#home-reader-open')?.addEventListener('click', () => {
+    if (!selectedHomeTs) return;
+    openRunInViewer(selectedHomeTs);
+  });
+  // Topic line toggles the full-prompt panel. Only fires when the
+  // run has a real topic; clicks on a non-expandable row are no-ops
+  // (the affordance is also visually hidden via the CSS class).
+  $('#home-reader-topic')?.addEventListener('click', () => {
+    const btn = $('#home-reader-topic');
+    if (!btn.classList.contains('home-reader-topic--expandable')) return;
+    const pre = $('#home-reader-prompt');
+    const expanded = btn.getAttribute('aria-expanded') === 'true';
+    btn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+    pre.hidden = expanded;
+  });
+}
+
+let selectedHomeTs = null;
+
+// Pick a run from the inbox. Marks it read, highlights it in the list,
+// and loads its synthesis into the reader pane. Stays on the home page.
+async function selectRunOnHome(ts) {
+  if (!ts) return;
+  selectedHomeTs = ts;
+  markRead(ts);
+  // Update the row state in-place so the user gets immediate feedback
+  // (selected highlight + read transition) without a full re-render
+  // that would scroll-jump the list.
+  $$('.home-row').forEach((row) => {
+    row.dataset.selected = row.dataset.ts === ts ? 'true' : 'false';
+    if (row.dataset.ts === ts) row.dataset.read = 'true';
+  });
+  await renderReader(ts);
+}
+
+// "Go to hunt" — leave the inbox and open the run viewer for this run.
+async function openRunInViewer(ts) {
+  if (!ts) return;
+  markRead(ts);
+  await loadRun(ts, { autoSynthesis: false }).catch((e) => {
+    console.warn('open run from home failed', e);
+  });
+}
+
+// Trash drawer on a row → opens the styled delete-confirm modal.
+// Blocks in-progress runs up-front (no modal needed — there's nothing
+// to confirm). The modal's confirm button executes the actual delete.
+function deleteRunFromHome(ts) {
+  const r = homeRuns.find((x) => x.timestamp === ts);
+  if (!r) return;
+  if (r.in_progress) {
+    alert(`Can't delete this hunt — it's currently running. Stop the hunt first.`);
+    return;
+  }
+  openDeleteModal(r);
+}
+
+// Pending-delete target. The modal's confirm button reads from this,
+// so the modal can be reused for any row without re-binding listeners.
+let pendingDelete = null;
+
+function openDeleteModal(r) {
+  const dialog = $('#home-delete-modal');
+  if (!dialog) return;
+  pendingDelete = r;
+  const raw = (r.nickname || homeHeadline(r) || formatRunDate(r.timestamp))
+    .replace(/\s+/g, ' ')
+    .trim();
+  const label = raw.length > 100 ? raw.slice(0, 100).replace(/\s+\S*$/, '') + '…' : raw;
+  $('#home-delete-target').innerHTML = `<strong>${escapeHtml(label)}</strong>`;
+  $('#home-delete-explain').textContent = r.incomplete
+    ? 'The folder and log will be removed. This cannot be undone.'
+    : 'This removes the folder, manifest, synthesis, and per-run buckets. Gems remain in cross-run memory. This cannot be undone.';
+  dialog.showModal();
+  // Move focus to Cancel by default — destructive action shouldn't be
+  // one-keystroke-away on a freshly-opened dialog.
+  dialog.querySelector('button.ghost[data-close]')?.focus();
+}
+
+function closeDeleteModal() {
+  pendingDelete = null;
+  const dialog = $('#home-delete-modal');
+  if (dialog?.open) dialog.close();
+}
+
+async function confirmDeleteFromModal() {
+  const r = pendingDelete;
+  if (!r) return;
+  const ts = r.timestamp;
+  const $btn = $('#home-delete-confirm');
+  $btn.disabled = true;
+  $btn.textContent = 'Deleting…';
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(ts)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      alert(`Could not delete: ${body.error || res.status}`);
+      return;
+    }
+  } catch (e) {
+    alert(`Could not delete: ${e.message}`);
+    return;
+  } finally {
+    $btn.disabled = false;
+    $btn.textContent = 'Delete hunt';
+  }
+  if (selectedHomeTs === ts) selectedHomeTs = null;
+  closeDeleteModal();
+  await renderHome();
+  // Keep state.runs in sync for the picker dropdown / run-view paths.
+  loadRuns().catch(() => {});
+}
+
+function wireDeleteModal() {
+  const dialog = $('#home-delete-modal');
+  if (!dialog) return;
+  dialog.querySelectorAll('[data-close]').forEach((el) =>
+    el.addEventListener('click', closeDeleteModal)
+  );
+  $('#home-delete-confirm')?.addEventListener('click', confirmDeleteFromModal);
+  // Backdrop click closes too. <dialog> reports clicks on the backdrop
+  // as clicks on the dialog element itself (the form-content children
+  // never bubble that target up), so we check target === dialog.
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) closeDeleteModal();
+  });
+  // ESC is handled natively by <dialog> — but make sure we clear the
+  // pending target so a stale reference can't fire after re-open.
+  dialog.addEventListener('close', () => { pendingDelete = null; });
+}
+
+wireDeleteModal();
+
+async function renderReader(ts) {
+  const run = homeRuns.find((r) => r.timestamp === ts);
+  if (!run) return;
+  const $empty = $('#home-reader-empty');
+  const $reader = $('#home-reader');
+  $empty.hidden = true;
+  $reader.hidden = false;
+  // Topic line — collapsed view shows a one-line preview; clicking
+  // expands a <pre> block below to show the full prompt as written.
+  // Only runs with a real topic field get the expand affordance;
+  // nickname-only / timestamp-only rows have nothing more to reveal.
+  const topicText = run.topic || run.nickname || formatRunDate(run.timestamp);
+  $('#home-reader-topic-text').textContent = topicText;
+  $('#home-reader-prompt').textContent = run.topic || '';
+  // Reset to collapsed on every selection — switching runs shouldn't
+  // surprise the user with someone else's open prompt panel.
+  $('#home-reader-topic').setAttribute('aria-expanded', 'false');
+  $('#home-reader-prompt').hidden = true;
+  $('#home-reader-topic').classList.toggle('home-reader-topic--expandable', !!run.topic);
+  $('#home-reader-time').textContent = formatRunDate(run.timestamp);
+  $('#home-reader-title').textContent = homeReaderTitle(run);
+  $('#home-reader-gems').innerHTML = homeReaderStats(run);
+  $('#home-reader-backend').textContent = run.backend ? `· ${run.backend}` : '';
+  const $body = $('#home-reader-body');
+  // Reset the scroll so opening a new run starts at the top of its
+  // synthesis, not mid-document.
+  const $reader2 = $('#home-reader');
+  $reader2.scrollTop = 0;
+  if (run.in_progress) {
+    $body.innerHTML = `<p><em>This hunt is still running. Open the hunt to follow scouts live.</em></p>`;
+    return;
+  }
+  if (run.incomplete || !run.synthesis_written) {
+    $body.innerHTML = `<p><em>No synthesis for this run yet.</em> Open the hunt to see the log and any partial output.</p>`;
+    return;
+  }
+  $body.innerHTML = '<p><em>Loading synthesis…</em></p>';
+  try {
+    const md = await api(`/api/runs/${ts}/synthesis`);
+    $body.innerHTML = window.marked ? window.marked.parse(md) : escapeHtml(md);
+  } catch (e) {
+    $body.innerHTML = `<p><em>Couldn't load synthesis: ${escapeHtml(e.message)}</em></p>`;
+  }
+}
+
+function homeReaderTitle(r) {
+  const h = r.preview?.headline?.trim();
+  if (h) return h;
+  if (r.topic) return r.topic.split('—')[0].trim();
+  if (r.nickname) return r.nickname;
+  return formatRunDate(r.timestamp);
+}
+
+function homeReaderStats(r) {
+  const parts = [];
+  const kept = r.gems_kept ?? 0;
+  const borderline = r.gems_borderline ?? 0;
+  if (kept || borderline) {
+    const inner = borderline
+      ? `<strong>${kept}</strong>+${borderline} gems`
+      : `<strong>${kept}</strong> gems`;
+    parts.push(inner);
+  } else {
+    parts.push('no gems kept');
+  }
+  return parts.join(' · ');
+}
+
+wireHome();
+
+// Bootstrap: populate runs in the background, then paint the inbox.
+// loadRuns() no longer auto-opens a run; the inbox is the landing view.
+(async () => {
+  try {
+    await loadRuns();
+  } catch (e) {
+    console.warn('loadRuns failed', e);
+  }
+  enterHome();
+})();
 
 checkRunningOnLoad();
 connectStream();

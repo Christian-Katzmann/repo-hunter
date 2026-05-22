@@ -7,6 +7,7 @@
     "start": "node viewer/server.mjs",
     "test:hunt-tools": "node scripts/hunt-tools-smoke.mjs",
     "test:search-tool": "node scripts/search-tool-smoke.mjs",
+    "test:domain-availability": "node scripts/domain-availability-smoke.mjs",
     "test:budget": "node scripts/budget-tracker-smoke.mjs && node scripts/budget-discipline-smoke.mjs",
     "desktop:icons": "APP_NAME='Repo Hunter' APP_SLUG='repo-hunter' bash scripts/desktop-icons.sh",
     "desktop:build": "bash scripts/desktop-build.sh",

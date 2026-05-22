@@ -29,6 +29,7 @@
 //   }
 
 import { spawnSync } from 'node:child_process';
+import { domainToASCII } from 'node:url';
 
 const SUPPORTED_BACKENDS = new Set(['github', 'web']);
 
@@ -328,12 +329,57 @@ function isTrackingParam(key) {
   return false;
 }
 
+export function canonicalizeDomain(input) {
+  if (!input || typeof input !== 'string') return '';
+  let raw = input.trim().normalize('NFC').toLowerCase();
+  if (!raw) return '';
+  raw = raw.replace(/^domain:/i, '').trim();
+
+  try {
+    if (/^[a-z][a-z0-9+\-.]*:\/\//i.test(raw)) {
+      raw = new URL(raw).hostname;
+    }
+  } catch {
+    return '';
+  }
+
+  raw = raw
+    .replace(/^\*\./, '')
+    .split(/[/?#]/)[0]
+    .replace(/:\d+$/, '')
+    .replace(/\.$/, '')
+    .trim();
+  if (!raw || !raw.includes('.')) return '';
+
+  const ascii = domainToASCII(raw);
+  if (!ascii || !ascii.includes('.')) return '';
+  const labels = ascii.split('.');
+  if (labels.some((label) => !label || label.length > 63)) return '';
+  if (!labels.every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label))) return '';
+  return ascii.toLowerCase();
+}
+
+function deriveDomainSourceKey(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  const candidate = meta.ascii_domain
+    || meta.domain
+    || meta.display_domain
+    || (meta.profile === 'domain-availability' ? meta.title : null);
+  if (meta.profile !== 'domain-availability' && !canonicalizeDomain(String(candidate || ''))) {
+    return null;
+  }
+  const domain = canonicalizeDomain(String(candidate || ''));
+  return domain ? `domain:${domain}` : null;
+}
+
 // `meta` is the gem meta block (or anything shaped like it). Returns the
-// namespaced source_key — `web:<canonical-url>` for web gems, the
-// existing `owner/repo:path` shape for GitHub gems, or null when neither
-// is derivable.
+// namespaced source_key — `domain:<ascii-fqdn>` for domain-availability
+// gems, `web:<canonical-url>` for other web gems, the existing
+// `owner/repo:path` shape for GitHub gems, or null when none is derivable.
 export function deriveSourceKey(meta) {
   if (!meta) return null;
+  const domainSourceKey = deriveDomainSourceKey(meta);
+  if (domainSourceKey) return domainSourceKey;
   const source = meta.source || meta;
   const url = source.canonical_url || source.url;
   if (url && (source.backend === 'web' || !source.repo)) {

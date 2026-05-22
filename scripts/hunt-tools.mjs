@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   search as searchTool,
   canonicalizeUrl,
+  canonicalizeDomain,
   deriveSourceKey,
 } from './search-tool.mjs';
 
@@ -15,6 +17,47 @@ const ROOT = process.env.REPO_HUNTER_ROOT
   : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIGEST = path.join(ROOT, 'digest', 'runs');
 const DB_PATH = process.env.REPO_HUNTER_DB || path.join(ROOT, 'state', 'findings.db');
+
+const DOMAIN_AVAILABILITY_MCP = {
+  id: 'mcp-domain-availability',
+  required: true,
+  command: 'uvx',
+  args: [
+    '--python=3.10',
+    '--from',
+    'git+https://github.com/imprvhub/mcp-domain-availability',
+    'mcp-domain-availability',
+  ],
+  expected_tools: ['check_domain'],
+};
+
+const DOMAIN_LENSES = [
+  {
+    id: 'literal-word',
+    label: 'literal public-sector vocabulary',
+    prompt: 'literal Danish and English terms from the brief',
+  },
+  {
+    id: 'place-name',
+    label: 'place or institution naming',
+    prompt: 'place-like names that feel credible in Danish public-sector contexts',
+  },
+  {
+    id: 'older-word',
+    label: 'older or civic vocabulary',
+    prompt: 'older, official, or civic words that still read clearly today',
+  },
+  {
+    id: 'function-verb',
+    label: 'function or verb naming',
+    prompt: 'verbs and service functions implied by the product',
+  },
+  {
+    id: 'adjacent-concept',
+    label: 'adjacent concept naming',
+    prompt: 'nearby concepts that preserve the brief without repeating it',
+  },
+];
 
 const VALID_PHASES = new Set([
   'setup',
@@ -85,6 +128,14 @@ const PROFILE_DEFS = {
       'Gem shape: an official regulatory, legal, or policy page that defines a requirement, classification, threshold, or compliance baseline. Accept signals: government/standards-body domain, dated text, structured articles or paragraphs, normative language, citations to underlying law.',
     mode: 'web',
     backend: 'web',
+  },
+  'domain-availability': {
+    gem_def:
+      'Gem shape: a viable domain-name candidate whose primary TLD is available or convincingly clear, with a per-TLD availability map, evidence source, trademark or brand-collision flags, and a short audience-fit note. Accept signals: high-confidence WHOIS/DNS evidence, primary TLD checked first, secondary TLDs used as tie-breakers, exact-name trademark checks from official surfaces, and a plain reason the name fits the audience.',
+    mode: 'web',
+    backend: 'web',
+    assignment_strategy: 'domain-lenses',
+    mcp_servers: [DOMAIN_AVAILABILITY_MCP],
   },
 };
 
@@ -161,6 +212,7 @@ async function main() {
       commands: [
         'compile-assignments',
         'compile-assignments-web',
+        'classify-topic',
         'memory-packet',
         'preflight-assignments',
         'record-run-start',
@@ -177,6 +229,7 @@ async function main() {
   const handlers = {
     'compile-assignments': compileAssignments,
     'compile-assignments-web': compileAssignmentsWeb,
+    'classify-topic': classifyTopicCommand,
     'memory-packet': memoryPacket,
     'preflight-assignments': preflightAssignments,
     'record-run-start': recordRunStart,
@@ -320,7 +373,10 @@ async function compileAssignments(input) {
   const topic = cleanTopic(input.topic || 'skills-hunt');
   const parsed = parseProfileOverride(topic);
   const normalizedTopic = parsed.topic || 'skills-hunt';
-  const profiles = parsed.profiles?.length
+  const requestedProfiles = parseRequestedProfiles(input, GITHUB_PROFILES);
+  const profiles = requestedProfiles?.length
+    ? requestedProfiles
+    : parsed.profiles?.length
     ? parsed.profiles
     : classifyProfiles(normalizedTopic);
   const topicSummary = summarizeTopic(normalizedTopic);
@@ -370,6 +426,17 @@ function parseProfileOverride(topic, allowed = GITHUB_PROFILES) {
   return { topic: match[2].trim(), profiles: profiles.length ? profiles : fallback };
 }
 
+function parseRequestedProfiles(input, allowed) {
+  const raw = input.profile || input.profiles || input.route_profile || input.routeProfile;
+  if (!raw) return null;
+  const profiles = String(raw)
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter((p) => PROFILE_DEFS[p] && allowed.has(p))
+    .slice(0, 2);
+  return profiles.length ? profiles : null;
+}
+
 function classifyProfiles(topic) {
   const t = topic.toLowerCase();
   const profiles = [];
@@ -393,6 +460,173 @@ function classifyProfiles(topic) {
     unique.push('library');
   }
   return unique.slice(0, 2);
+}
+
+async function classifyTopicCommand(input) {
+  const topic = cleanTopic(input.topic || input.text || 'skills-hunt');
+  const hint = normalizeBackendHint(input.hint);
+  return classifyTopic(topic, { hint });
+}
+
+function normalizeBackendHint(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return ['github', 'web', 'hybrid'].includes(v) ? v : null;
+}
+
+function classifyTopic(topic, { hint = null } = {}) {
+  const normalizedTopic = cleanTopic(topic || 'skills-hunt');
+  const t = normalizedTopic.toLowerCase();
+  const signals = new Set();
+  const backendScores = { github: 0, web: 0, hybrid: 0 };
+  const profileScores = {};
+
+  const addBackend = (backend, weight, signal) => {
+    backendScores[backend] += weight;
+    if (signal) signals.add(`${backend}.${signal}`);
+  };
+  const addProfile = (profile, weight, signal) => {
+    profileScores[profile] = (profileScores[profile] || 0) + weight;
+    if (signal) signals.add(`${profile}: ${signal}`);
+  };
+  const has = (re) => re.test(t);
+
+  if (hint) addBackend(hint, 0.28, `hint:${hint}`);
+  if (normalizedTopic === 'skills-hunt') {
+    addBackend('github', 1.1, 'default-topic');
+    addProfile('skills', 1.0, 'default-topic');
+  }
+
+  const domains = extractTopicDomains(normalizedTopic);
+  if (domains.length) {
+    addBackend('web', 0.32 + Math.min(0.22, domains.length * 0.04), 'named-domain');
+    if (domains.some((d) => /(?:^|\.)gov(?:\.|$)|borger\.dk|virk\.dk|sundhed\.dk|retsinformation\.dk|skat\.dk|digst\.dk|nldesignsystem|digital\.gov/.test(d))) {
+      addProfile('gov-pattern', 0.72, 'public-sector-domain');
+    }
+  }
+
+  if (has(/\b(domain name hunt|domain naming|available domain|domain availability|availability map)\b/)) {
+    addBackend('web', 0.92, 'availability-intent');
+    addProfile('domain-availability', 1.35, 'domain-name-hunt');
+  }
+  if (has(/\b(primary tld|secondary tlds?|tld|whois|registrar|trademark|clearance|brand collision)\b/)) {
+    addBackend('web', 0.62, 'domain-clearance-term');
+    addProfile('domain-availability', 1.05, 'tld-clearance');
+  }
+  if (has(/\b[a-z0-9-]+\.(?:dk|com|eu|org|net|io|ai)-class\b/)) {
+    addBackend('web', 0.55, 'domain-class-brief');
+    addProfile('domain-availability', 0.86, 'domain-class-brief');
+  }
+
+  if (has(/\b(website|web site|page|pricing|landing page|docs page|knowledge base|regulator page|policy page|public content|screenshot|microcopy|rendered|fetch)\b/)) {
+    addBackend('web', 0.5, 'page-shaped');
+  }
+  if (has(/\b(government|public[- ]sector|kommune|borger|virk|sundhed|retsinformation|digitaliseringsstyrelsen|digst|mitid|gov\.uk|uswds|18f|digital\.gov)\b/)) {
+    addBackend('web', 0.46, 'public-sector');
+    addProfile('gov-pattern', 0.82, 'public-sector');
+  }
+  if (has(/\b(design system|designsystem|component library|pattern library|style guide|component docs?|do\/dont|do and don)\b/)) {
+    addBackend('web', 0.28, 'design-system-docs');
+    addProfile('design-system-page', 0.72, 'design-system-docs');
+  }
+  if (has(/\b(competitor|competing|alternative|alternatives|versus|vs\.?|teardown|reverse[- ]engineer|pricing page|positioning|launch|onboarding)\b/)) {
+    addBackend('web', 0.48, 'competitor-research');
+    addProfile('competitor', 0.9, 'competitor-research');
+  }
+  if (has(/\b(regulation|regulatory|law|legal|compliance|gdpr|nis2|ai act|directive|standard|iso\s?\d{4,5}|article \d+|paragraph|official guidance)\b/)) {
+    addBackend('web', 0.64, 'regulatory-source');
+    addProfile('regulatory-source', 0.92, 'regulatory-source');
+  }
+
+  if (has(/\b(github|repo|repos|repositories|open[- ]source|source code|code|implementation|examples?|package|manifest)\b/)) {
+    addBackend('github', 0.5, 'source-artifact');
+  }
+  if (has(/\b(library|libraries|framework|sdk|runtime|cli|engine|parser|scanner|linter|plugin|mcp server|package|tooling|api|rag|evaluation|evals?)\b/)) {
+    addBackend('github', 0.62, 'library-artifact');
+    addProfile('library', 0.86, 'library-artifact');
+  }
+  if (has(/\b(ui|ux|interaction|animation|layout|component|design pattern|implementation pattern|admin dashboard|dense dashboard|production trick)\b/)) {
+    addBackend('github', 0.32, 'implementation-pattern');
+    addProfile('pattern', 0.78, 'implementation-pattern');
+  }
+  if (has(/\b(old|abandoned|forgotten|stale|dormant|unmaintained|revive|resurrect|buried)\b/)) {
+    addBackend('github', 0.42, 'buried-treasure');
+    addProfile('buried-treasure', 0.94, 'buried-treasure');
+  }
+  if (has(/\b(skill|workflow|prompt|agent|playbook|methodolog|mental model|principle)\b/)) {
+    addBackend('github', 0.28, 'skill-workflow');
+    addProfile('skills', 0.58, 'skill-workflow');
+  }
+
+  if (has(/\b(repos?|repositories|github|source|code)\b[\s\S]{0,80}\b(posts?|pages?|website|rendered|docs?|documentation|web)\b/)
+    || has(/\b(posts?|pages?|website|rendered|docs?|documentation|web)\b[\s\S]{0,80}\b(repos?|repositories|github|source|code)\b/)
+    || has(/\bcompare\b[\s\S]{0,80}\b(rendered|website|docs?|pages?)\b[\s\S]{0,80}\b(source|repos?|github|implementation)\b/)) {
+    addBackend('hybrid', 1.15, 'explicit-mixed-evidence');
+  }
+
+  let backend = pickBackend(backendScores);
+  let confidence = confidenceForScores(backend, backendScores);
+  let fallbackReason = null;
+  if (backendScores[backend] < 0.55) {
+    backend = 'github';
+    confidence = 0.45;
+    fallbackReason = 'low_confidence_default';
+    addProfile('skills', 0.1, 'low-confidence-default');
+  }
+
+  let profile = pickProfileByScore(profileScores);
+  if (backend === 'web' && !WEB_PROFILES.has(profile)) {
+    profile = classifyWebProfiles(normalizedTopic)[0] || 'domain-content';
+  } else if (backend === 'github' && !GITHUB_PROFILES.has(profile)) {
+    profile = classifyProfiles(normalizedTopic)[0] || 'skills';
+  } else if (!profile || !PROFILE_DEFS[profile]) {
+    profile = backend === 'web' ? 'domain-content' : 'skills';
+  }
+
+  return {
+    backend,
+    profile,
+    confidence,
+    signals_matched: [...signals],
+    fallback_reason: fallbackReason,
+  };
+}
+
+function pickBackend(scores) {
+  if (scores.hybrid >= 1 && scores.web >= 0.45 && scores.github >= 0.45) return 'hybrid';
+  return Object.entries(scores)
+    .sort((a, b) => (b[1] - a[1]) || backendPriority(a[0]) - backendPriority(b[0]))[0][0];
+}
+
+function backendPriority(backend) {
+  return backend === 'github' ? 0 : backend === 'web' ? 1 : 2;
+}
+
+function confidenceForScores(backend, scores) {
+  const values = Object.entries(scores)
+    .filter(([name]) => name !== 'hybrid' || backend === 'hybrid')
+    .sort((a, b) => b[1] - a[1]);
+  const top = scores[backend] || values[0]?.[1] || 0;
+  const runner = values.find(([name]) => name !== backend)?.[1] || 0;
+  const margin = top - runner;
+  const confidence = 0.5 + (margin / Math.max(top + runner, 1)) * 0.38 + Math.min(top, 2.5) * 0.04;
+  return Number(Math.max(0.35, Math.min(0.98, confidence)).toFixed(2));
+}
+
+function pickProfileByScore(scores) {
+  const priority = {
+    'domain-availability': 0,
+    'regulatory-source': 1,
+    'gov-pattern': 2,
+    'design-system-page': 3,
+    competitor: 4,
+    library: 5,
+    pattern: 6,
+    'buried-treasure': 7,
+    'domain-content': 8,
+    skills: 9,
+  };
+  return Object.entries(scores)
+    .sort((a, b) => (b[1] - a[1]) || (priority[a[0]] ?? 99) - (priority[b[0]] ?? 99))[0]?.[0] || null;
 }
 
 function summarizeTopic(topic) {
@@ -540,6 +774,11 @@ function profileGemDef(profile) {
   return PROFILE_DEFS[profile]?.gem_def || PROFILE_DEFS.skills.gem_def;
 }
 
+function profileMcpServers(profile) {
+  const servers = PROFILE_DEFS[profile]?.mcp_servers;
+  return Array.isArray(servers) ? servers.map((server) => ({ ...server })) : [];
+}
+
 // ─── compile-assignments-web (Phase 3.2 / Decision 5: fork cleanly) ────
 //
 // Web hunts have natural-language phrase queries (often with `site:`
@@ -556,7 +795,10 @@ async function compileAssignmentsWeb(input) {
   const topic = cleanTopic(input.topic || 'web-hunt');
   const parsed = parseProfileOverride(topic, WEB_PROFILES);
   const normalizedTopic = parsed.topic || topic;
-  const profiles = parsed.profiles?.length
+  const requestedProfiles = parseRequestedProfiles(input, WEB_PROFILES);
+  const profiles = requestedProfiles?.length
+    ? requestedProfiles
+    : parsed.profiles?.length
     ? parsed.profiles
     : classifyWebProfiles(normalizedTopic);
   const topicSummary = summarizeTopic(normalizedTopic);
@@ -564,12 +806,21 @@ async function compileAssignmentsWeb(input) {
     ? 'screenshot'
     : 'text';
   const assignments = buildWebAssignmentsForTopic(normalizedTopic, profiles);
-  const enriched = assignments.slice(0, 5).map((assignment, index) => ({
-    scout_id: assignment.scout_id || `wave1-${index + 1}`,
-    profile_gem_def: profileGemDef(assignment.profile || profiles[0]),
-    capture,
-    ...assignment,
-  }));
+  // Future specialized profiles use the same path: add an inline
+  // `mcp_servers` array to the profile entry (for example
+  // `library-eval` could declare a package-registry MCP), and the
+  // compiler will carry it into every matching assignment.
+  const enriched = assignments.slice(0, 5).map((assignment, index) => {
+    const profile = assignment.profile || profiles[0];
+    const mcpServers = profileMcpServers(profile);
+    return {
+      scout_id: assignment.scout_id || `wave1-${index + 1}`,
+      profile_gem_def: profileGemDef(profile),
+      capture,
+      ...assignment,
+      ...(mcpServers.length ? { mcp_servers_required: mcpServers } : {}),
+    };
+  });
   const output = {
     status: 'ok',
     run_id: runId,
@@ -593,6 +844,10 @@ function classifyWebProfiles(topic) {
   const t = topic.toLowerCase();
   const picked = [];
   const has = (re) => re.test(t);
+  if (has(/\b(domain name hunt|domain naming|available domain|domain availability|availability map|primary tld|secondary tlds?|whois|registrar|trademark|clearance|brand collision)\b/)
+    || has(/\b[a-z0-9-]+\.(?:dk|com|eu|org|net|io|ai)-class\b/)) {
+    picked.push('domain-availability');
+  }
   if (has(/\b(gov|government|public[- ]sector|borger|virk|sundhed|skat|nemlog|mitid|digst|retsinformation|gov\.uk|18f|estonia\.ee|gov\.au|nldesignsystem|digital\.gov)\b/)) {
     picked.push('gov-pattern');
   }
@@ -675,7 +930,86 @@ function detectWebLanguages(topic, domains) {
   return [...langs];
 }
 
+function extractDomainTlds(topic) {
+  const ordered = [];
+  const add = (tld) => {
+    const normalized = String(tld || '').trim().toLowerCase().replace(/^[^.]/, (m) => `.${m}`);
+    if (/^\.[a-z]{2,12}$/.test(normalized) && !ordered.includes(normalized)) ordered.push(normalized);
+  };
+  const primaryMatch = /\bprimary\s+tld\s*[:=-]?\s*(\.[a-z]{2,12})/i.exec(topic);
+  if (primaryMatch) add(primaryMatch[1]);
+  const secondaryMatch = /\bsecondary\s+tlds?\s*[:=-]?\s*([^\n]+)/i.exec(topic);
+  if (secondaryMatch) {
+    for (const tld of secondaryMatch[1].match(/\.[a-z]{2,12}/gi) || []) add(tld);
+  }
+  for (const tld of topic.match(/\.(?:dk|com|eu|org|net|io|ai|co|de|nl|se|no|fi|uk)\b/gi) || []) add(tld);
+  if (!ordered.length) add(/\b(danish|dansk|danmark|public sector|kommune|borger|virk|digst)\b/i.test(topic) ? '.dk' : '.com');
+  const primary_tld = ordered[0];
+  const defaults = primary_tld === '.dk' ? ['.com', '.eu', '.org'] : ['.com', '.net', '.org', '.eu'];
+  for (const tld of defaults) add(tld);
+  return {
+    primary_tld,
+    secondary_tlds: ordered.filter((tld) => tld !== primary_tld).slice(0, 4),
+  };
+}
+
+function detectDomainLanguage(topic, primaryTld) {
+  const t = topic.toLowerCase();
+  if (primaryTld === '.dk' || /\b(danish|dansk|danmark|kommune|forvaltning|borger|virk|sundhed|digst)\b/.test(t)) return 'da';
+  if (primaryTld === '.de' || /\b(german|deutsch)\b/.test(t)) return 'de';
+  if (primaryTld === '.nl' || /\b(dutch|nederland)\b/.test(t)) return 'nl';
+  return 'en';
+}
+
+function extractDomainAudience(topic) {
+  const lines = String(topic || '').split(/\n+/);
+  const explicit = lines
+    .map((line) => /\b(?:audience|target users?|buyers?)\s*[:=-]\s*(.+)$/i.exec(line)?.[1])
+    .find(Boolean);
+  if (explicit) return brief(explicit, 160);
+  if (/\b(public[- ]sector|government|kommune|borger|virk|digst|forvaltning)\b/i.test(topic)) {
+    return 'Danish public-sector compliance professionals';
+  }
+  return 'People named in the domain hunt brief';
+}
+
+function buildDomainLensQuery(topic, lens, primaryTld, secondaryTlds) {
+  const summary = summarizeTopic(topic).replace(/\s+/g, ' ').slice(0, 180);
+  return [
+    `domain name candidates`,
+    lens.prompt,
+    `primary ${primaryTld}`,
+    `secondary ${secondaryTlds.join(' ')}`,
+    summary,
+  ].join(' ');
+}
+
+function buildDomainAvailabilityAssignments(topic) {
+  const { primary_tld, secondary_tlds } = extractDomainTlds(topic);
+  const language = detectDomainLanguage(topic, primary_tld);
+  const audience = extractDomainAudience(topic);
+  return DOMAIN_LENSES.map((lens, index) => ({
+    scout_id: `wave1-${index + 1}`,
+    search_kind: 'web',
+    profile: 'domain-availability',
+    query: buildDomainLensQuery(topic, lens, primary_tld, secondary_tlds),
+    candidate_lens: lens.id,
+    primary_tld,
+    secondary_tlds,
+    language,
+    audience,
+    candidate_target: 10,
+    tier: index < 2 ? 'T1' : 'T2',
+    flavor: lens.id,
+    lens_label: lens.label,
+    site: null,
+  }));
+}
+
 function buildWebAssignmentsForTopic(topic, profiles) {
+  if (profiles.includes('domain-availability')) {
+    return buildDomainAvailabilityAssignments(topic);
+  }
   const domains = extractTopicDomains(topic);
   const aspects = extractWebAspects(topic);
   const languages = detectWebLanguages(topic, domains);
@@ -692,6 +1026,7 @@ function buildWebAssignmentsForTopic(topic, profiles) {
   };
   const broadQuery = (profile, aspectIdx) => {
     const aspect = aspects[aspectIdx % aspects.length] || 'pattern';
+    if (profile === 'domain-availability') return `${fallbackPhrase} domain availability whois trademark`;
     if (profile === 'design-system-page') return `${fallbackPhrase} design system ${aspect}`;
     if (profile === 'regulatory-source') return `${fallbackPhrase} regulation official ${aspect}`;
     if (profile === 'competitor') return `${fallbackPhrase} ${aspect} comparison`;
@@ -841,11 +1176,11 @@ async function preflightAssignments(input) {
   for (const assignment of assignmentsInput) {
     let result;
     try {
-      result = await preflightOne(assignment, input);
+      result = await preflightOne(assignment, { ...input, run_id: runId });
       if (!result.passed && !input.offline && !input.dry_run) {
         const repair = repairAssignment(assignment);
         if (repair) {
-          const repaired = await preflightOne(repair, input);
+          const repaired = await preflightOne(repair, { ...input, run_id: runId });
           if (repaired.passed) {
             result = { ...repaired, repaired_from: assignment.query };
           }
@@ -881,6 +1216,10 @@ async function preflightAssignments(input) {
 }
 
 async function preflightOne(assignment, input) {
+  const runId = input.run_id || input.runId;
+  if (runId && Array.isArray(assignment.mcp_servers_required) && assignment.mcp_servers_required.length) {
+    await writeMcpManifest(runId, assignment);
+  }
   if (input.offline || input.dry_run) {
     return {
       assignment,
@@ -891,6 +1230,9 @@ async function preflightOne(assignment, input) {
       notes: ['offline/dry_run preflight skipped'],
     };
   }
+  if (assignment.profile === 'domain-availability') {
+    return inspectDomainAvailabilityPreflight(assignment, input);
+  }
   let result;
   if (assignment.search_kind === 'web') {
     result = await inspectWebQuery(assignment, input);
@@ -900,6 +1242,107 @@ async function preflightOne(assignment, input) {
     result = await inspectCodeQuery(assignment);
   }
   return { assignment, ...result };
+}
+
+async function writeMcpManifest(runId, assignment) {
+  const servers = assignment.mcp_servers_required || [];
+  const manifest = {
+    run_id: runId,
+    scout_id: assignment.scout_id,
+    profile: assignment.profile,
+    generated_at: new Date().toISOString(),
+    mcp_servers_required: servers,
+    expected_tools: servers.flatMap((server) => server.expected_tools || []),
+    assignment: {
+      search_kind: assignment.search_kind,
+      query: assignment.query,
+      candidate_lens: assignment.candidate_lens || null,
+      primary_tld: assignment.primary_tld || null,
+      secondary_tlds: assignment.secondary_tlds || [],
+      language: assignment.language || null,
+      audience: assignment.audience || null,
+    },
+  };
+  const file = path.join(runDir(runId), 'mcp', `${assignment.scout_id || 'scout'}.json`);
+  await writeJsonFile(file, manifest);
+}
+
+function inspectDomainAvailabilityPreflight(assignment) {
+  const servers = assignment.mcp_servers_required || [];
+  const health = servers.map((server) => ({
+    id: server.id,
+    command: server.command,
+    command_available: commandAvailable(server.command),
+    configured: mcpServerConfigured(server.id),
+    expected_tools: server.expected_tools || [],
+  }));
+  const warnings = [];
+  for (const server of health) {
+    if (!server.command_available) warnings.push(`${server.id}: command not found (${server.command})`);
+    if (!server.configured) warnings.push(`${server.id}: not present in Codex/Claude MCP config`);
+  }
+  if (!assignment.primary_tld || !/^\.[a-z]{2,12}$/.test(assignment.primary_tld)) {
+    warnings.push('primary TLD missing or invalid');
+  }
+  const assignmentWithHealth = {
+    ...assignment,
+    mcp_health: health,
+    mcp_fallback_allowed: warnings.length > 0,
+    ...(warnings.length ? { mcp_warnings: warnings } : {}),
+  };
+  return {
+    assignment: assignmentWithHealth,
+    passed: true,
+    plausible: health.some((server) => server.command_available && server.configured) ? 1 : 0,
+    total: Math.max(health.length, 1),
+    top_hits: health.map((server) => ({
+      status: server.command_available && server.configured ? 'READY' : 'FALLBACK',
+      name: server.id,
+      description: server.command_available
+        ? `${server.command} available; ${server.configured ? 'MCP configured' : 'MCP config missing'}`
+        : `${server.command} not found`,
+      reasons: server.expected_tools.map((tool) => `expected tool: ${tool}`),
+    })),
+    warnings,
+    notes: [
+      `domain preflight: ${assignment.primary_tld} primary, ${(assignment.secondary_tlds || []).join(', ') || 'no secondary TLDs'}`,
+      warnings.length
+        ? 'MCP not fully ready; scouts must use WebFetch fallback and low-confidence availability fields.'
+        : 'MCP declared and locally configured.',
+    ],
+  };
+}
+
+function commandAvailable(command) {
+  if (!command) return false;
+  if (command.includes('/')) {
+    return spawnSync('/bin/sh', ['-lc', `[ -x ${shellQuote(command)} ]`], { stdio: 'ignore' }).status === 0;
+  }
+  return spawnSync('/bin/sh', ['-lc', `command -v ${shellQuote(command)} >/dev/null 2>&1`], { stdio: 'ignore' }).status === 0;
+}
+
+function mcpServerConfigured(serverId) {
+  if (!serverId) return false;
+  const home = os.homedir();
+  const codexHome = process.env.CODEX_HOME || path.join(home, '.codex');
+  const candidates = [
+    path.join(codexHome, 'config.toml'),
+    path.join(home, '.claude.json'),
+    path.join(home, '.claude', 'settings.json'),
+    path.join(home, '.claude', 'settings.local.json'),
+    path.join(ROOT, '.mcp.json'),
+  ];
+  return candidates.some((file) => {
+    try {
+      return fsSync.readFileSync(file, 'utf8').includes(serverId);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function repairAssignment(assignment) {
@@ -1138,6 +1581,9 @@ async function writeEmptyManifest(runId, input, assignments) {
     version: 'v3',
     backend: input.backend || null,
     topic: input.topic || null,
+    depth: input.depth || null,
+    preset: input.preset || null,
+    search_backend: input.search_backend || null,
     profiles_used: [...new Set(assignments.map((a) => a.profile).filter(Boolean))],
     wave1_hunters: 0,
     wave2_hunters: 0,
@@ -1330,7 +1776,7 @@ async function recordGem(input) {
   if (!pending) throw new Error(`pending gem missing: ${path.relative(ROOT, pendingPath)}`);
   const gem = normalizePendingGem(pending, rank);
   const sourceKey = sourceKeyForGem(gem);
-  if (!sourceKey) throw new Error('pending gem missing source repo/path');
+  if (!sourceKey) throw new Error('pending gem missing source key');
   const confidence = Number.isFinite(Number(gem.meta.confidence)) ? Number(gem.meta.confidence) : 0;
   const inserted = dbQuery(`
     INSERT OR IGNORE INTO gems (
@@ -1401,9 +1847,22 @@ function normalizePendingGem(pending, rank) {
   const source = metaInput.source || pending.source || {};
   const rankNum = Number.parseInt(metaInput.rank || rank, 10);
   const id = String(metaInput.id || rank).padStart(3, '0');
-  const isWeb = source.backend === 'web'
+  const domainName = canonicalizeDomain(
+    metaInput.ascii_domain
+    || metaInput.domain
+    || metaInput.display_domain
+    || (metaInput.profile === 'domain-availability' ? metaInput.title : ''),
+  );
+  const isDomainAvailability = metaInput.profile === 'domain-availability' || Boolean(domainName);
+  const sourceUrl = source.url
+    || pending.url
+    || (isDomainAvailability && domainName
+      ? `mcp://mcp-domain-availability/check_domain/${domainName}`
+      : null);
+  const isWeb = isDomainAvailability
+    || source.backend === 'web'
     || (!source.repo && (source.url || source.canonical_url));
-  const url = source.url || pending.url || null;
+  const url = sourceUrl;
   const canonical = source.canonical_url
     || (url && isWeb ? canonicalizeUrl(url) : null);
   const meta = {
@@ -1416,7 +1875,16 @@ function normalizePendingGem(pending, rank) {
     tier: metaInput.tier || pending.tier || null,
     language: metaInput.language || pending.language || null,
     flavor: metaInput.flavor || pending.flavor || null,
-    domain: metaInput.domain || pending.domain || null,
+    domain: isDomainAvailability ? domainName : (metaInput.domain || pending.domain || null),
+    display_domain: metaInput.display_domain || pending.display_domain || (isDomainAvailability ? metaInput.domain || domainName : null),
+    ascii_domain: metaInput.ascii_domain || pending.ascii_domain || (domainName || null),
+    primary_tld: metaInput.primary_tld || pending.primary_tld || null,
+    secondary_tlds: metaInput.secondary_tlds || pending.secondary_tlds || [],
+    lens: metaInput.lens || metaInput.candidate_lens || pending.lens || null,
+    tlds: metaInput.tlds || pending.tlds || null,
+    trademark_flags: metaInput.trademark_flags || pending.trademark_flags || [],
+    brand_collision_flags: metaInput.brand_collision_flags || pending.brand_collision_flags || [],
+    audience_fit_note: metaInput.audience_fit_note || pending.audience_fit_note || '',
     ecosystem: metaInput.ecosystem || pending.ecosystem || null,
     profile: metaInput.profile || pending.profile || null,
     search_kind: metaInput.search_kind || pending.search_kind || null,
@@ -1486,6 +1954,9 @@ async function baseManifest(runId) {
     version: 'v3',
     backend: runRow.backend || assignments.backend || null,
     topic: runRow.topic || assignments.topic || null,
+    depth: assignments.depth || null,
+    preset: assignments.preset || null,
+    search_backend: assignments.search_backend || null,
     profiles_used: assignments.profiles_used || [],
     wave1_hunters: 0,
     wave2_hunters: 0,
@@ -1548,6 +2019,7 @@ async function finalizeRun(input) {
   const dir = runDir(runId);
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = (await readJsonFile(manifestPath, null)) || (await baseManifest(runId));
+  const assignments = await readJsonFile(path.join(dir, 'assignments.json'), {});
   const candidateRows = await readCandidateLines(path.join(dir, 'candidates.ndjson'));
   const inferredHunters = candidateRows.length;
   const inferredCandidates = candidateRows.reduce((sum, row) => (
@@ -1569,6 +2041,7 @@ async function finalizeRun(input) {
   manifest.gems_kept = kept;
   manifest.gems_borderline = borderline;
   manifest.gems_duplicate = duplicate;
+  normalizeManifestFromAssignments(manifest, assignments, candidateRows);
   if (input.nickname) manifest.nickname = String(input.nickname);
   await writeJsonFile(manifestPath, manifest);
   dbExec(`
@@ -1590,6 +2063,47 @@ async function finalizeRun(input) {
     gems_borderline: borderline,
     gems_duplicate: duplicate,
   };
+}
+
+function normalizeManifestFromAssignments(manifest, assignments = {}, candidateRows = []) {
+  if (!assignments || typeof assignments !== 'object') assignments = {};
+  manifest.backend ||= assignments.backend || null;
+  manifest.topic ||= assignments.topic || null;
+  manifest.depth ||= assignments.depth || null;
+  manifest.preset ||= assignments.preset || null;
+  manifest.search_backend ||= assignments.search_backend || null;
+  if (!Array.isArray(manifest.profiles_used) || !manifest.profiles_used.length) {
+    manifest.profiles_used = Array.isArray(assignments.profiles_used)
+      ? assignments.profiles_used
+      : [];
+  }
+  if ((!Array.isArray(manifest.queries) || !manifest.queries.length) && Array.isArray(assignments.assignments)) {
+    manifest.queries = assignments.assignments.map((a) => ({ ...a, promotions: 0 }));
+  }
+
+  const countsByScout = new Map();
+  const errorsByScout = new Map();
+  for (const row of candidateRows || []) {
+    const scoutId = row?.scout_id || null;
+    if (!scoutId) continue;
+    const count = Array.isArray(row.payload)
+      ? row.payload.filter((item) => item && typeof item === 'object').length
+      : 0;
+    countsByScout.set(scoutId, count);
+    if (row.error) errorsByScout.set(scoutId, row.error);
+  }
+  if (Array.isArray(manifest.queries)) {
+    manifest.queries = manifest.queries.map((query) => {
+      if (!query?.scout_id) return query;
+      const scoutId = query.scout_id;
+      return {
+        ...query,
+        ...(countsByScout.has(scoutId) ? { candidates_returned: countsByScout.get(scoutId) } : {}),
+        ...(errorsByScout.has(scoutId) ? { scout_error: errorsByScout.get(scoutId) } : {}),
+      };
+    });
+  }
+  return manifest;
 }
 
 function sourceKeyForMeta(meta) {
