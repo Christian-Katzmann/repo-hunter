@@ -21,6 +21,9 @@ spend provider quota or money and take 15-45 minutes.
 3. `orchestrator/hunt.codex.md` before changing the Codex backend prompt.
 4. `viewer/server.mjs` before touching run launch, budget, SSE, SQLite, or
    in-progress marker behavior.
+5. `docs/failure-modes.md` before changing how partial runs, stale sources, or
+   model overconfidence are described.
+6. `.github/workflows/check.yml` before changing `npm run check`.
 
 ## Invariants
 
@@ -33,6 +36,8 @@ spend provider quota or money and take 15-45 minutes.
 - Keep `state/in-progress.<backend>.json` marker writes. The desktop wrapper
   uses these markers to warn before quitting during a live hunt.
 - Do not string-concat SQL. Use the local `sq()` helper in `viewer/server.mjs`.
+- Keep `.github/workflows/check.yml` aligned with `npm run check`; CI should be
+  the same proof a local contributor runs.
 - Prefer cheap verification: syntax checks and smoke tests first, real hunts
   only with explicit human approval.
 
