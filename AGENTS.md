@@ -51,6 +51,17 @@ curl -fsS http://localhost:5050/api/runs | head -c 1
 
 Expected first byte: `[`.
 
+## Product Conventions
+
+- Public screenshots should use realistic but impersonal topic names. Avoid
+  screenshots that show personal names, private paths, or financial data in the
+  synthesis body.
+- Visual assets live in `design/`. The social preview source is
+  `design/social/social-preview.png`. Screenshot captions live in
+  `design/screenshots/README.md`.
+- The viewer palette is defined in `viewer/style.css` `:root` variables. Social
+  preview and publication assets should use the same palette.
+
 ## Desktop Wrapper
 
 The macOS wrapper is optional. It bakes the repo path at build time, so rebuild

@@ -7,7 +7,9 @@ gems in SQLite, and gives you a small browser UI for triage.
 Status: usable public alpha. The Node viewer is portable. The optional desktop
 wrapper is macOS-only.
 
-![Repo Hunter showing a live hunt log and curated findings](repo-hunter-log-find.png)
+![Repo Hunter showing a selected hunt run with synthesis and curated gems](design/screenshots/02-run-synthesis.png)
+
+*The viewer renders AI scout findings as a browseable synthesis with numbered gems, so you read the curated first pass instead of raw search results.*
 
 ## What This Is Not
 
@@ -137,6 +139,14 @@ Repo Hunter keeps user data out of the public repo:
 
 These paths are ignored by git. Back them up if the data matters.
 
+## Public Assets
+
+Publication assets live in `design/`:
+
+- `design/screenshots/` contains the README hero and supporting screenshots.
+- `design/social/social-preview.png` is the GitHub social preview source.
+- `design/visual-principles.md` records the screenshot and social preview rules.
+
 ## Development
 
 ```bash
@@ -146,6 +156,11 @@ npm start
 
 `npm run check` performs syntax checks and local smoke tests. It does not start
 a real hunt.
+
+## Decisions
+
+- [0001 - Folder as API](docs/decisions/0001-folder-as-api.md)
+- [0002 - No hosted live demo](docs/decisions/0002-no-hosted-demo.md)
 
 ## License
 
