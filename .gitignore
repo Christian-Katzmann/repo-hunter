@@ -23,6 +23,7 @@ digest/notepads/
 .playwright-mcp/
 campaigns/
 reports/
+design/trailer/.frames/
 
 # OS / editor cruft
 .DS_Store

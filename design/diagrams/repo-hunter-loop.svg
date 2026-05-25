@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc">
+  <title id="title">Repo Hunter local research loop</title>
+  <desc id="desc">A loop from topic and budget through agent scouts, local run folders, the viewer, SQLite memory, and the next hunt.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0d0d0e; }
+      .panel { fill: #16161a; stroke: #2a2a30; stroke-width: 2; }
+      .panelStrong { fill: #1c1c22; stroke: #c4a06c; stroke-width: 3; }
+      .trust { fill: none; stroke: #3a3a44; stroke-width: 2; stroke-dasharray: 10 12; }
+      .label { fill: #e8e8ed; font-family: Arial; font-size: 33px; font-weight: 700; }
+      .small { fill: #a8a8b2; font-family: Arial; font-size: 24px; }
+      .mono { fill: #c4a06c; font-family: Courier; font-size: 23px; font-weight: 700; }
+      .caption { fill: #888892; font-family: Courier; font-size: 22px; }
+      .arrow { fill: none; stroke: #c4a06c; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+      .arrowSoft { fill: none; stroke: #7fb39e; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#c4a06c"/>
+    </marker>
+    <marker id="arrowSoft" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#7fb39e"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1600" height="900"/>
+  <rect class="trust" x="80" y="106" width="1440" height="668" rx="46"/>
+  <text class="caption" x="118" y="156">LOCAL MACHINE BOUNDARY - RUN OUTPUTS, NOTES, AND MEMORY STAY ON DISK</text>
+
+  <rect class="panel" x="130" y="254" width="250" height="170" rx="18"/>
+  <text class="mono" x="166" y="303">01</text>
+  <text class="label" x="166" y="350">Topic + budget</text>
+  <text class="small" x="166" y="389">A bounded question,</text>
+  <text class="small" x="166" y="420">not an open tab.</text>
+
+  <rect class="panel" x="492" y="254" width="250" height="170" rx="18"/>
+  <text class="mono" x="528" y="303">02</text>
+  <text class="label" x="528" y="350">Agent scouts</text>
+  <text class="small" x="528" y="389">Claude or Codex runs</text>
+  <text class="small" x="528" y="420">under a cap.</text>
+
+  <rect class="panelStrong" x="854" y="254" width="286" height="170" rx="18"/>
+  <text class="mono" x="890" y="303">03</text>
+  <text class="label" x="890" y="350">Folder as API</text>
+  <text class="small" x="890" y="389">digest/runs/&lt;timestamp&gt;</text>
+  <text class="small" x="890" y="420">holds the evidence.</text>
+
+  <rect class="panel" x="1252" y="254" width="250" height="170" rx="18"/>
+  <text class="mono" x="1288" y="303">04</text>
+  <text class="label" x="1288" y="350">Viewer triage</text>
+  <text class="small" x="1288" y="389">Read synthesis, approve</text>
+  <text class="small" x="1288" y="420">gems, write notes.</text>
+
+  <rect class="panel" x="854" y="554" width="286" height="150" rx="18"/>
+  <text class="mono" x="890" y="602">05</text>
+  <text class="label" x="890" y="648">SQLite memory</text>
+  <text class="small" x="890" y="686">Dedupes findings across runs.</text>
+
+  <rect class="panel" x="492" y="554" width="250" height="150" rx="18"/>
+  <text class="mono" x="528" y="602">06</text>
+  <text class="label" x="528" y="648">Next hunt</text>
+  <text class="small" x="528" y="686">Earlier judgment shapes</text>
+  <text class="small" x="528" y="716">the next search.</text>
+
+  <path class="arrow" marker-end="url(#arrow)" d="M380 339 H474"/>
+  <path class="arrow" marker-end="url(#arrow)" d="M742 339 H836"/>
+  <path class="arrow" marker-end="url(#arrow)" d="M1140 339 H1234"/>
+  <path class="arrowSoft" marker-end="url(#arrowSoft)" d="M1377 424 C1377 622 1298 658 1158 642"/>
+  <path class="arrowSoft" marker-end="url(#arrowSoft)" d="M854 638 H760"/>
+  <path class="arrowSoft" marker-end="url(#arrowSoft)" d="M617 554 C617 488 472 482 352 424"/>
+
+  <text class="caption" x="130" y="806">The product is the loop: expensive AI work happens at the edge, and durable evidence stays local.</text>
+  <text class="caption" x="130" y="838">Human triage feeds the next run.</text>
+</svg>

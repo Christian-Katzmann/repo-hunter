@@ -1,0 +1,30 @@
+# Repo Hunter
+
+> Local-first AI research runner for long, judgment-heavy searches.
+
+Repo Hunter starts Claude or Codex scout sessions, writes their outputs under `digest/runs/<timestamp>/`, dedupes findings in local SQLite, and provides a small browser viewer for reading syntheses, triaging gems, and carrying useful findings into later runs.
+
+## Status
+
+Usable public alpha. The Node viewer is portable. The optional desktop wrapper is macOS-only. Real hunts can spend provider quota or money; `npm run check` is the safe verification command and does not start a hunt.
+
+## Key Links
+
+- `README.md`: public install path, operating model, screenshots, and commands.
+- `AGENTS.md`: conventions for AI coding assistants working in this repository.
+- `docs/failure-modes.md`: known ways the system can mislead or fail.
+- `docs/decisions/0001-folder-as-api.md`: why run output is folder-backed.
+- `docs/decisions/0002-no-hosted-demo.md`: why there is no public live demo.
+- `design/visual-principles.md`: screenshot, social preview, and motion-artifact rules.
+
+## Safe Commands
+
+- `npm run check`: syntax checks and smoke tests without starting a hunt.
+- `npm start`: starts the local viewer at `http://localhost:5050` by default.
+- `npm run desktop:quit`: stops wrapper/server processes during cleanup.
+
+## Guardrails
+
+- Do not run a real hunt just to test a code change.
+- Keep generated user data out of git: `digest/runs/`, `digest/ideas/`, `digest/notepads/`, `state/findings.db`, and `state/topic-prompts.json`.
+- Keep the same-backend concurrency guard and `state/in-progress.<backend>.json` marker writes in `viewer/server.mjs`.
