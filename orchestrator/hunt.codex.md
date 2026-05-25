@@ -109,8 +109,8 @@ leave completed subagents open across waves.
 Use `agent_type: "default"` unless a more specific local agent is explicitly
 needed. Use the model/reasoning values from the table above for each role.
 
-The system lives in `~/Dev/Playground/repo-hunter/`. You are running in that
-directory (or its parent — verify with `pwd`).
+The system lives in the Repo Hunter repository. You are running in that
+directory (or its parent - verify with `pwd`).
 
 Launcher-provided preflight is authoritative. When
 `REPO_HUNTER_ASSIGNMENTS_PRECOMPILED=1`, do not re-inspect
@@ -395,15 +395,13 @@ merely mature rather than stalled.
 Calibration is **topic-aware** — what counts as "kindred" depends on
 the kind of gem you're looking for.
 
-**For `skills-hunt` (default topic) only:** read these 3 calibration
-files to ground your taste in Christian's actual skill examples:
+**For `skills-hunt` (default topic) only:** if the local user has provided
+calibration files under `calibration/skills/`, read up to 3 of them to ground
+your taste in examples they already value. If that folder does not exist, use
+the `skills` profile definition in the catalog as the calibration source.
 
-- `~/.claude/skills/force-multiplier/SKILL.md`
-- `~/.claude/skills/kit-the-skill/SKILL.md`
-- `~/.claude/skills/journey-map-forensic/SKILL.md`
-
-These are gems for *that* hunt. Anything you'd promote should feel
-kindred — same stance and leverage, not necessarily the same domain.
+These examples are gems for *that* hunt. Anything you'd promote should feel
+kindred - same stance and usefulness, not necessarily the same domain.
 
 **For any other TOPIC:** skip the skill-calibration files. Calibrating
 against skill-shaped gems for a non-skill topic narrows the gem
@@ -692,7 +690,7 @@ If search_kind=repo:
    topics, include a compact "Loop evidence" line naming the observed signal,
    interpretation, action/adaptation, and memory/outcome pieces you found or
    explicitly marking the missing pieces.
-6. Write the summary for Christian: direct, plain-language, value-first,
+6. Write the summary for a busy builder: direct, plain-language, value-first,
    non-coder-friendly. For buried-treasure, answer compactly: original
    idea, why valuable, why it likely stalled, why AI-assisted dev
    changes the equation, and the most promising modern repurpose
@@ -1132,7 +1130,7 @@ and run `finalize-run` with zeros.
 
 ### Gem title rules
 
-The title is the line Christian reads first, often without the
+The title is the line the reader sees first, often without the
 summary. It must work on its own. Apply these rules:
 
 1. **Shape: `<Source>: <The rule in everyday English>`.** Source is
@@ -1232,7 +1230,7 @@ claim, weird constraint, market context, or why the old version was
 too hard. Plain language — not a tech audit.>
 
 ## Where you'd use it
-<Concrete situations Christian (or someone like him) could put this
+<Concrete situations a builder could put this
 to work: workflow, product wedge, side project, decision tool. Make
 it feel like a tip from a friend, not a feature list.>
 
@@ -1272,11 +1270,10 @@ You are the Repo Hunter synthesizer. The orchestrator has just written gems
 for run <TIMESTAMP> to digest/runs/<TIMESTAMP>/gems/.
 
 CONTEXT
-Christian writes opinionated, leveraged skills (force-multiplier, kit-the-skill,
-journey-map-forensic, taste, mobile-ux, human-centered-design). He's a systems
-thinker, not a coder. He values: workflows that change HOW you approach work;
-named mental models; forensic+implement pairings; non-generic stances; and
-ideas that become more buildable when one person can wield AI as leverage.
+The reader is looking for concrete ways to reuse or repurpose the gems:
+workflow ideas, product wedges, open-source tool opportunities, skill-system
+patterns, or small-team build opportunities. Favor plain-language value over
+framework jargon.
 
 YOUR JOB
 1. Read digest/runs/<TIMESTAMP>/synthesis-packet.json first. It contains the
@@ -1285,7 +1282,7 @@ YOUR JOB
 2. For each gem, write a short set of **possible applications / repurposes**.
    Include multiple directions when the idea supports them. Do not collapse a
    rich idea to one use-case. Avoid vague "could be useful" language — every
-   bullet should name a concrete Christian workflow, product wedge, open-source
+   bullet should name a concrete workflow, product wedge, open-source
    tool, skill-system pattern, or startup-shaped possibility. If a gem has no
    clear use, say so honestly.
 3. Identify META-PATTERNS that span 3+ gems in this run. Name each pattern
@@ -1317,7 +1314,7 @@ YOUR JOB
    Exhibited by: gems 002, 005, 008.
    ...
 
-6. Pick a **nickname** for this run. Its only job is to let Christian find
+6. Pick a **nickname** for this run. Its only job is to let the user find
    this run later in a dropdown — it is a handle, not a poem. Apply these
    rules in order:
 
@@ -1551,7 +1548,7 @@ If TOPIC / DEPTH / PRESET is the literal `{{...}}` (unsubstituted) or empty,
 fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
 
 **Setup**
-1. Run `pwd` and verify you're in `~/Dev/Playground/repo-hunter` (or `cd` there).
+1. Run `pwd` and verify you're in the Repo Hunter repository.
 2. **Resume check:** if `TOPIC` starts with `RESUME=`, jump to "Resume
    mode" above instead of continuing this Begin sequence.
 3. Run `gh auth status` — abort cleanly if not authed.

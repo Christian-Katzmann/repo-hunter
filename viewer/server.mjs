@@ -2493,7 +2493,7 @@ async function getRehearsalProjection(body) {
 //   1. duplicate-of-prior-approved — "5 of 8 finds are already in your
 //      shortlist (3 new)". Compares this run's manifest source_keys to
 //      prior runs' gem_status entries (shortlist | approved). The first
-//      question Christian asks post-run is "did this teach me anything
+//      question after a run is "did this teach me anything
 //      new?" — so this lands first.
 //   2. cost-vs-comparable — "$2.40 vs $1.10 median across 7 similar runs
 //      (claude)". A 2× anomaly is the only signal that improves *future*
@@ -2687,7 +2687,7 @@ async function getCloserInsights(runId) {
 //
 // Live chips in the run panel currently colour themselves by raw
 // scout-emitted confidence. That number reflects what the scout *thought*
-// about a candidate, not whether Christian later approved it. This builds
+// about a candidate, not whether the user later approved it. This builds
 // the loop the other way: for each scout, count how many of its past
 // landings were approved vs rejected, and let the chip render reflect that
 // historical signal.
@@ -3093,8 +3093,8 @@ function buildCodexLaunch(prompt, { orchestratorPair }) {
 //   1. SUPPRESSED  — lines the user can't act on AND that fire dozens
 //      of times per run. Dropped before they ever reach the terminal.
 //      Codex's "failed to load skill" pre-flight is the canonical case:
-//      Codex tries to load every SKILL.md under ~/.codex/skills/ and
-//      ~/Dev/skills/ on every session start AND every sub-agent spawn
+//      Codex can load large skill directories on every session start and
+//      every sub-agent spawn
 //      (so ~10 noise lines × every scout). The rejected skills never
 //      enter the model context — they cost zero tokens — but they
 //      drown out the actual run signal. Truly useless for the captain.

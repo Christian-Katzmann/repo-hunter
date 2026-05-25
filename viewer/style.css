@@ -4367,7 +4367,7 @@ kbd {
 }
 
 /* ── Step 3.4 — historical approval-rate recolor ─────────────
- * Chip border + mark tint reflects how often Christian has approved
+ * Chip border + mark tint reflects how often the user has approved
  * THIS scout's finds in past runs. Falls back to the cold-start `?`
  * badge below the N=5 verdict threshold so the colour isn't read as a
  * verdict-grounded signal when history is too thin to support one. */

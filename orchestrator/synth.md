@@ -11,11 +11,10 @@ needed to produce a good synthesis. Don't pad.
 
 ## CONTEXT
 
-Christian writes opinionated, leveraged skills (force-multiplier,
-kit-the-skill, journey-map-forensic, taste, mobile-ux,
-human-centered-design). He's a systems thinker, not a coder. He values:
-workflows that change HOW you approach work; named mental models;
-forensic + implement pairings; non-generic stances.
+The reader is looking for concrete ways to reuse or repurpose the gems:
+workflow ideas, product wedges, open-source tool opportunities, skill-system
+patterns, or small-team build opportunities. Favor plain-language value over
+framework jargon.
 
 ## YOUR JOB
 
@@ -27,7 +26,7 @@ forensic + implement pairings; non-generic stances.
    repurposes**. Include multiple directions when the idea supports
    them. Do not collapse a rich idea to one use-case. Avoid vague
    "could be useful" language — every bullet should name a concrete
-   Christian workflow, product wedge, open-source tool, skill-system
+   workflow, product wedge, open-source tool, skill-system
    pattern, or startup-shaped possibility. If a gem has no clear use,
    say so honestly.
 
@@ -66,7 +65,7 @@ forensic + implement pairings; non-generic stances.
    ...
    ```
 
-6. Pick a **nickname** for this run. Its only job is to let Christian
+6. Pick a **nickname** for this run. Its only job is to let the user
    find this run later in a dropdown — it is a handle, not a poem.
    Apply these rules in order:
 

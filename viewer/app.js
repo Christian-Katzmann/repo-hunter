@@ -157,8 +157,8 @@ function runDisplayName(r) {
   return r.nickname || formatRunDate(r.timestamp);
 }
 
-// Render a run-id timestamp as "DD/MM/YY-HHMM". Three shapes ship in
-// digest/runs/ + .adx/ today:
+// Render a run-id timestamp as "DD/MM/YY-HHMM". Three shapes may exist in
+// run folders:
 //   1. "2026-05-03-2244"        — legacy minute granularity
 //   2. "2026-05-04-084847"      — mid-era second granularity (no T/Z)
 //   3. "2026-05-07T172153Z"     — current ISO-compact (T separator, Z suffix)
@@ -3158,7 +3158,7 @@ function resetRehearsal() {
 // Friendly ms → "5 min" / "4–11 min" / "12s" formatting. Shows a single
 // number when the percentile range is a degenerate single sample; a
 // "low–high" range when there's a real spread.
-function formatEtaRange(stats) {
+function formatProjectionEtaRange(stats) {
   if (!stats || !stats.sample_n) return null;
   const toMin = (ms) => ms / 60_000;
   const round = (n) => (n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
@@ -3338,7 +3338,7 @@ async function runRehearsal() {
       rehearseConfigEl.textContent = describeRehearsedConfig(data.config);
     }
     renderRehearsalPhases(data.phases);
-    const etaText  = formatEtaRange(data.projections?.eta);
+    const etaText  = formatProjectionEtaRange(data.projections?.eta);
     const costText = formatCostRange(data.projections?.cost);
     renderRehearsalVital(
       rehearseEtaEl,

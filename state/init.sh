@@ -103,7 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_ideas_mode       ON ideas(mode);
 CREATE INDEX IF NOT EXISTS idx_ideas_updated_at ON ideas(updated_at);
 
 -- Many-to-many tags linking an idea to projects and/or skills.
--- value is free-form text (project name from PROJECT_MAP.md or skill folder name);
+-- value is free-form text (project name, skill folder name, or other local tag);
 -- existence is not enforced so the user can pre-tag an unmapped project.
 CREATE TABLE IF NOT EXISTS idea_tags (
   idea_id    INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,

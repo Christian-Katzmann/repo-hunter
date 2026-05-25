@@ -1,90 +1,152 @@
 # Repo Hunter
 
-An overnight agent swarm that hunts GitHub for *opinionated, leveraged,
-expertise-codifying* workflows — gems — and curates a digest you can browse in
-the morning.
+Repo Hunter is a local-first research runner for long, judgment-heavy searches.
+It starts AI scouts, writes their findings into a local digest folder, dedupes
+gems in SQLite, and gives you a small browser UI for triage.
 
-## What it does
+Status: usable public alpha. The Node viewer is portable. The optional desktop
+wrapper is macOS-only.
 
-You start a hunt (from the dock app, or from `claude "$(cat orchestrator/hunt.md)"`).
-A Sonnet planner reads your existing skills as a calibration set, then
-dispatches Haiku hunters across GitHub. They run sequentially through code
-search (rate-limit aware), drill into promising repos via the contents API,
-and apply judgment-based filtering for the gem profile. A Sonnet evaluator
-confirms each find. Graph-walkers extend from hits to author-adjacent and
-sibling-skill territory. An Opus synthesizer writes a final pass naming
-cross-gem meta-patterns. A SQLite state DB gives the system memory across
-runs — every gem you've seen, every vote you've cast, persisted.
+![Repo Hunter showing a live hunt log and curated findings](repo-hunter-log-find.png)
 
-The default hunt looks for **agent skills** specifically (Claude Code, Codex,
-Qwen Code, Gemini, Cursor rules, persona files, character cards — whatever
-encodes a workflow with intent and leverage). The first run typically lands
-6–15 gems plus a synthesis pass identifying the meta-patterns connecting them.
+## What This Is Not
 
-## What it doesn't do
+- Not a hosted search product or shared team workspace.
+- Not a generic keyword scraper.
+- Not a zero-cost operation: real hunts run AI CLI sessions and may spend quota
+  or money depending on your provider.
+- Not a replacement for reading the source material. It creates a curated first
+  pass so you can decide what deserves attention.
 
-It doesn't search by keyword and dump results. The whole architecture exists
-because skills *deserving of attention* are needles in a haystack of generic
-helpers — the agents apply taste judgment to filter, not regex.
+## Quick Start
 
-## Hunting other things
+Requirements:
 
-The system is generic. The hunt accepts an arbitrary topic via the `+ new run`
-button: "Rust async patterns", "RAG eval methodologies", "browser automation
-libraries", "AI news this week", whatever. The orchestrator generates fresh
-queries from the topic across the same tier × language matrix.
-
-The default skill-hunt is the use case the system was designed around and the
-calibration files are tuned to. Topic-driven hunts work but inherit the same
-gem-profile bias (opinionated, leveraged, codified-expertise) — they reward
-**workflows with stance** over passive information dumps.
-
-## Why no separate "hunter modes"
-
-Tempting to build "Skill Hunter / News Hunter / Patterns Hunter" as separate
-modes. Resisting on purpose. The topic field already enables the breadth, and
-splitting into modes invites scope creep. If a specific recurring use emerges
-that warrants its own preset (saved topic + tuned queries + custom calibration),
-it can be added then. Until then: one hunter, one good app, focused.
-
-## Running
+- Node.js 20 or newer
+- SQLite 3
+- GitHub CLI (`gh`) authenticated with `gh auth login`
+- At least one supported agent CLI:
+  - Claude Code (`claude`) for the Claude backend
+  - Codex CLI (`codex`) for the Codex backend
 
 ```bash
-# launch the dock app, then use + new run
-open "$HOME/Desktop/MyApps/Repo Hunter.app"
-
-# or start the viewer alone (no hunt), then use + new run
-node viewer/server.mjs   # → http://localhost:5050
+git clone https://github.com/Christian-Katzmann/repo-hunter.git
+cd repo-hunter
+./install.sh
+npm start
 ```
 
-Start hunts from the viewer whenever possible. That path applies the $10
-budget cap and writes the running-hunt marker used by the desktop quit dialog.
-The direct terminal launcher is a recovery path only.
+Open the URL printed by the server. By default it is
+`http://localhost:5050`.
 
-## Layout
+Start with the viewer. Use the `+ new run` button so Repo Hunter can apply the
+budget cap, write in-progress markers, stream logs, and keep the SQLite state
+consistent.
 
-```
-repo-hunter/
-├── orchestrator/         # the agent system (prompts + master hunt.md)
-│   ├── hunt.md           # master prompt, parameterizable via topic/depth/preset
-│   └── start-nightly.sh  # caffeinate + claude launcher
-├── state/                # cross-run memory
-│   ├── findings.db       # SQLite: gems, feedback, runs, bucket assignments
-│   └── init.sh           # schema setup, idempotent
-├── digest/runs/<TS>/     # one folder per run, written by the orchestrator
-│   ├── manifest.json
-│   ├── synthesis.md      # Opus pass
-│   └── gems/<NNN>/       # meta.json + content.md + notes.md
-├── viewer/               # local dock app — server + static UI
-├── scripts/              # appify desktop-build/install/quit + wrapper.swift
-└── docs/
-    ├── desktop-launcher.md
-    └── desktop-launcher.appify-report.md
+## Useful Commands
+
+```bash
+npm start                # start the local viewer
+npm run check            # syntax checks + smoke tests that do not start a hunt
+npm run state:init       # initialize or upgrade state/findings.db
+npm run desktop:build    # optional macOS app wrapper
+npm run desktop:install  # copy the wrapper to the install folder
+npm run desktop:quit     # stop the wrapper/server processes
 ```
 
-## Status
+You can change the viewer port with:
 
-v3 architecture: two-pass adaptive hunt with graph-walking, sequential wave-1
-to respect code-search rate limits, graph-walkers in parallel for cross-author
-discovery, Opus synthesizer for cross-gem meta-pattern extraction, persistent
-SQLite state with shortlist/approved/rejected buckets for triaging findings.
+```bash
+PORT=5051 npm start
+```
+
+You can set the default soft budget for new runs with:
+
+```bash
+REPO_HUNTER_MAX_BUDGET=10 npm start
+```
+
+## How It Works
+
+```text
+viewer
+  -> prepares run settings and starts an agent CLI process
+  -> streams logs over Server-Sent Events
+  -> writes run folders under digest/runs/<timestamp>/
+  -> persists cross-run memory in state/findings.db
+  -> exposes shortlist / approved / rejected buckets in the UI
+```
+
+The folder is the API. Each run writes:
+
+- `digest/runs/<timestamp>/manifest.json`
+- `digest/runs/<timestamp>/synthesis.md`
+- `digest/runs/<timestamp>/gems/<rank>/meta.json`
+- `digest/runs/<timestamp>/gems/<rank>/content.md`
+- `digest/runs/<timestamp>/gems/<rank>/notes.md`
+
+Cross-run memory lives in `state/findings.db`. User-created prompt shortcuts
+live in `state/topic-prompts.json`; the file is created when the app needs it
+and is intentionally ignored by git.
+
+## Running Hunts
+
+Repo Hunter supports three search shapes:
+
+- **GitHub**: code, repos, READMEs, prompts, packages, and dotfiles.
+- **Web**: rendered pages and public docs.
+- **Hybrid**: both GitHub and web when the topic genuinely needs both.
+
+The viewer path is the safe path. It enforces the same-backend concurrency
+guard and writes `state/in-progress.<backend>.json`, which the desktop wrapper
+uses to warn before quitting during a live hunt.
+
+The terminal fallback exists for recovery only:
+
+```bash
+bash orchestrator/start-nightly.sh
+```
+
+That path bypasses some viewer protections. Prefer the viewer unless you are
+debugging.
+
+## Desktop Wrapper
+
+The optional `.app` wrapper is for macOS. It builds a small Swift WebKit shell
+around the local Node server:
+
+```bash
+npm run desktop:build
+npm run desktop:install
+```
+
+The plain Node server is the portable path. A Dockerfile is intentionally not
+included because Repo Hunter has no service dependencies. The shortest reliable
+install path is clone, `./install.sh`, then `npm start`.
+
+## Local State
+
+Repo Hunter keeps user data out of the public repo:
+
+- `digest/runs/` - generated hunt outputs
+- `digest/ideas/` - saved idea bodies
+- `digest/notepads/` - per-gem notes
+- `state/findings.db` - SQLite memory
+- `state/topic-prompts.json` - local prompt shortcuts
+- `desktop/` - generated desktop app bundle
+
+These paths are ignored by git. Back them up if the data matters.
+
+## Development
+
+```bash
+npm run check
+npm start
+```
+
+`npm run check` performs syntax checks and local smoke tests. It does not start
+a real hunt.
+
+## License
+
+MIT.
