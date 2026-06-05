@@ -56,6 +56,40 @@ curl -fsS http://localhost:5050/api/runs | head -c 1
 
 Expected first byte: `[`.
 
+## Overnight Hunts (headless runner)
+
+`scripts/overnight-hunt-runner.mjs` drives a queue of hunts one at a time
+through the viewer HTTP API, with a hard local-clock cutoff (`HUNT_STOP_HHMM`,
+default `0645`). **Launch it from a normal login Terminal, never from inside an
+AI/agent session** — a nested launch breaks the spawned `claude`/`codex` auth and
+can wedge setup.
+
+```bash
+HUNT_BACKEND=claude HUNT_STOP_ON_PARTIAL=1 \
+  HUNT_QUEUE=state/overnight-queue-<date>.json \
+  node scripts/overnight-hunt-runner.mjs
+```
+
+- **Smooth default:** claude defaults to `standard` depth + `balanced` preset
+  (full wave1 + wave2 + Opus synthesis, ~15-20 min/hunt) so a night covers the
+  whole queue; codex keeps `deep`/`heavy`. Override with `HUNT_DEPTH` /
+  `HUNT_PRESET`.
+- **Ports:** the runner picks a free port automatically and rolls past one the
+  desktop app already holds (`HUNT_PORT`, `HUNT_PORT_AUTO`).
+- **Never a silent 0-gem night:** it starts its owned viewer with
+  `REPO_HUNTER_STREAM_PARTIALS=0` (drops the per-token stream that can wedge
+  setup) and a setup watchdog (`REPO_HUNTER_SETUP_WATCHDOG_MS`, 8 min). If a run
+  completes with scout candidates but 0 recorded gems, the runner auto-runs
+  `node scripts/hunt-tools.mjs promote-candidates --run-id <TS>`, which
+  deterministically records every find into `manifest.gems` + the review inbox.
+  The orchestrator should call `promote-candidates` itself rather than hand-roll
+  an inline script (a malformed inline writer once left a run with 0 gems despite
+  45 finds).
+- **Health = files, not spend.** Judge a live run by `state.json` phase,
+  `progress.log` / `candidates.ndjson` growth, and `scouts/` — not `$`-spend or
+  `run.log` presence (both can be empty on a healthy claude run). `/api/runs/current`
+  exposes this as a `health` block.
+
 ## Product Conventions
 
 - Public screenshots should use realistic but impersonal topic names. Avoid
