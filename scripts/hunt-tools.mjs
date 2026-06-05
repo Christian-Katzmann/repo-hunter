@@ -672,8 +672,37 @@ function keywords(topic) {
     .slice(0, 8);
 }
 
+// Connectives and gem-definition scaffolding that slip through the keyword
+// stoplist but are never topic content. Left in, they produced boundary-
+// spanning noise seeds like "querying over" / "over time" and let scouts
+// search the "Want:" header word itself.
+const SEED_STOP = new Set([
+  'over', 'onto', 'upon', 'via', 'per', 'using', 'used', 'based', 'within',
+  'without', 'through', 'toward', 'towards', 'beyond', 'atop', 'into', 'across',
+  'around', 'among', 'amongst', 'versus', 'vs', 'etc',
+  'want', 'wants', 'wanted', 'seeking', 'goal', 'gem', 'gems', 'reject',
+  'rejects', 'welcome', 'welcomed', 'each', 'every', 'time', 'times',
+  'local-first', 'open-source', 'state-of-the-art',
+]);
+
+// Two/three-letter tokens that are real, searchable technical terms.
+const SHORT_TECH_SEEDS = new Set([
+  'ai', 'ci', 'cd', 'ml', 'sql', 'llm', 'api', 'rag', 'sdk', 'orm', 'dsl',
+  'tts', 'stt', 'p2p',
+]);
+
+// Restrict seed generation to the part of a topic that describes what to find:
+// the headline and the Want: wishlist. Reject: lists anti-topic terms, and Per
+// gem: often names private projects; searching either hurts gem yield.
+function topicSearchText(topic) {
+  let text = String(topic || '');
+  const cut = text.search(/\b(?:reject|rejects|per[\s-]?gem)\b\s*:/i);
+  if (cut > 0) text = text.slice(0, cut);
+  return text.replace(/\b(?:want|wants|seeking|goal)\s*:/gi, ' ');
+}
+
 function topicSearchSeeds(topic) {
-  const text = searchableTopicText(topic).toLowerCase();
+  const text = searchableTopicText(topicSearchText(topic)).toLowerCase();
   const seeds = [];
   const add = (seed) => {
     const normalized = seed.trim().replace(/\s+/g, ' ');
@@ -691,11 +720,28 @@ function topicSearchSeeds(topic) {
     add('dependency audit');
   }
 
-  const base = keywords(topic);
+  const isStrong = (token) =>
+    token.includes('-') || token.length >= 4 || SHORT_TECH_SEEDS.has(token);
+
+  // Hyphenated compounds such as semantic-layer, knowledge-tracing, and
+  // dbt-metrics are usually high-signal seeds, but they can live deep in the
+  // wishlist and get lost to keywords()' doc-order cap. Harvest them directly.
+  const compounds = [...new Set(
+    (text.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)+/gu) || [])
+      .filter((compound) => compound.length >= 5 && !SEED_STOP.has(compound) && !/^\d/.test(compound)),
+  )].sort((a, b) => a.split('-').length - b.split('-').length);
+
+  // Concept bigrams, but only between two strong tokens - never a connective.
+  const base = keywords(topicSearchText(topic)).filter((token) => !SEED_STOP.has(token));
+  const bigrams = [];
   for (let i = 0; i < base.length - 1; i += 1) {
-    add(`${base[i]} ${base[i + 1]}`);
+    if (isStrong(base[i]) && isStrong(base[i + 1])) bigrams.push(`${base[i]} ${base[i + 1]}`);
   }
-  if (base.length >= 3) add(base.slice(0, 3).join(' '));
+
+  compounds.forEach(add);
+  bigrams.filter((bigram) => bigram.includes('-')).forEach(add);
+  bigrams.forEach(add);
+  base.filter(isStrong).forEach(add);
   base.forEach(add);
 
   return seeds.slice(0, 8);
@@ -1198,21 +1244,36 @@ async function preflightAssignments(input) {
     }
     rows.push(result);
   }
-  const passing = rows.filter((row) => row.passed).map((row) => row.assignment);
+  const viable = rows.filter((row) => row.passed).map((row) => row.assignment);
+  const selectionLimit = preflightAssignmentLimit(input);
+  const passing = selectionLimit == null ? viable : viable.slice(0, selectionLimit);
   const status = passing.length ? 'ok' : 'no_viable_assignments';
+  const warnings = [];
+  if (selectionLimit != null && viable.length > passing.length) {
+    warnings.push(`depth=quick selected ${passing.length}/${viable.length} viable assignments`);
+  }
   const output = {
     status,
     run_id: runId,
     assignments_total: assignmentsInput.length,
     assignments_passed: passing.length,
+    assignments_viable: viable.length,
+    ...(selectionLimit != null ? { assignments_limit: selectionLimit } : {}),
     assignments: passing,
     results: rows,
+    warnings,
   };
   await writeJsonFile(path.join(runDir(runId), 'preflight.json'), output);
   if (!passing.length) {
     await writeEmptyManifest(runId, input, assignmentsInput);
   }
   return output;
+}
+
+function preflightAssignmentLimit(input) {
+  const explicit = Math.floor(metric(input.assignment_limit ?? input.max_assignments, 0));
+  if (explicit > 0) return explicit;
+  return String(input.depth || '').toLowerCase() === 'quick' ? 3 : null;
 }
 
 async function preflightOne(assignment, input) {

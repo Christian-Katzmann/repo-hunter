@@ -155,9 +155,9 @@ try {
   assert.equal(invocations[0].budget, 2, 'orchestrator launched with scout_budget=$2');
   assert.equal(invocations[1].budget, 1, 'synth launched with synth_budget=$1');
   // Second invocation should carry the picked synth model — defaults to
-  // the `opus-4.7` picker ID under the balanced preset, which resolves
-  // to the explicit `claude-opus-4-7` CLI arg (Step 2.2 model registry).
-  assert.equal(invocations[1].model, 'claude-opus-4-7', `synth model should be claude-opus-4-7, got ${invocations[1].model}`);
+  // the `opus-4.8` picker ID under the balanced preset, which resolves
+  // to the explicit `claude-opus-4-8` CLI arg (Step 2.2 model registry).
+  assert.equal(invocations[1].model, 'claude-opus-4-8', `synth model should be claude-opus-4-8, got ${invocations[1].model}`);
 
   console.log('budget-discipline-smoke passed');
   console.log('  scout_spent_usd =', runBudget.scout_spent_usd);

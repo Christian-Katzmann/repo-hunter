@@ -436,6 +436,14 @@ per-hunter wall time (~30–60s) keeps you well clear of GitHub's
 burst-shaping. Five proven queries beats eight where some get
 rate-limited.
 
+**Run all five — an empty early scout is not a verdict on the plan.** Dispatch
+every wave-1 query even if `wave1-1` (or any early scout) returns `[]` or an
+error. A single 0-candidate return is information about that one query, not a
+signal to abort the hunt: across five different interpretations, queries, and
+search kinds, some early misses are expected. Only AFTER all five have returned
+do you weigh *aggregate* signal (the "Decide wave 2" step below) — never stop
+mid-wave-1 because the first result was empty.
+
 ### Default skills-hunt query table
 
 When `TOPIC=skills-hunt` exactly (or unset), use these hardcoded queries:

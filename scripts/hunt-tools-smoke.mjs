@@ -96,12 +96,51 @@ try {
   assert.ok(out.assignments.some((assignment) => assignment.query === 'prompt injection framework'));
   assert.ok(out.assignments.every((assignment) => !assignment.query.includes('building security observatory')));
 
+  // Long-sentence queue topics must yield real search concepts, not boundary
+  // bigrams like "querying over" or terms from Reject:/Per gem: clauses.
+  out = runTool('compile-assignments', {
+    run_id: runId,
+    backend: 'codex',
+    topic:
+      'PROFILE=library,pattern: Trustworthy natural-language and semantic-layer '
+      + 'querying over official or statistical datasets. Want: metric/semantic '
+      + 'layers (dbt-metrics, cube-style), grounded text-to-SQL with verification. '
+      + 'Reject: bare LLM-to-SQL toy wrappers, chat-over-docs RAG with no provenance. '
+      + 'Per gem: the trust mechanism for private-dashboard.example.',
+  });
+  assert.equal(out.assignments.length, 5);
+  const longTopicQueries = out.assignments.map((assignment) => assignment.query.toLowerCase());
+  assert.ok(
+    longTopicQueries.some((query) => query.includes('natural-language') || query.includes('semantic-layer')),
+    `expected a headline compound seed, got: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.some((query) => query.includes('text-to-sql') || query.includes('dbt-metrics') || query.includes('cube-style')),
+    `expected a Want-clause compound seed, got: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.every((query) => !/\bover\b/.test(query)),
+    `connective "over" leaked into a seed: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.every((query) => !query.includes('wrapper') && !query.includes('private-dashboard')),
+    `reject/per-gem term leaked into a seed: ${longTopicQueries.join(' | ')}`,
+  );
+
   out = runTool('memory-packet', { run_id: runId });
   assert.equal(out.status, 'ok');
 
   out = runTool('preflight-assignments', { run_id: runId, offline: true });
   assert.equal(out.status, 'ok');
   assert.equal(out.assignments_passed, 5);
+  assert.equal(out.assignments_viable, 5);
+
+  out = runTool('preflight-assignments', { run_id: runId, offline: true, depth: 'quick' });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.assignments_passed, 3);
+  assert.equal(out.assignments_viable, 5);
+  assert.equal(out.assignments_limit, 3);
+  assert.ok(out.warnings.some((warning) => warning.includes('selected 3/5')));
 
   // ─── compile-assignments-web (Phase 3.2) ─────────────────────────
   // Classifier should pick gov-pattern, queries should include

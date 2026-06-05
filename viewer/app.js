@@ -5438,7 +5438,7 @@ function modelLabelFor(pickerId) {
 }
 
 // Compose the active phase's model chip: "scouts: Sonnet 4.6" while the
-// orchestrator/scouts are running, "synthesis: Opus 4.7" once synth has
+// orchestrator/scouts are running, "synthesis: Opus 4.8" once synth has
 // started. Falls back to the legacy single `cfg.model` field for
 // historical runs that don't carry per-role IDs.
 function activeRoleModelLabel(cfg, st) {
