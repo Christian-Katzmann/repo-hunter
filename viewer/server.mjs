@@ -42,6 +42,8 @@
 // Static files (index.html, style.css, app.js) served from this directory.
 
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn, spawnSync, execSync } from 'node:child_process';
@@ -105,9 +107,48 @@ const VALID_TAG_KINDS     = new Set(['project', 'skill']);
 // which splits scout vs synth and tracks each pool separately. The SDK
 // cap is the last-resort backstop; server-side cost accounting drives
 // wind-down, scout-cap, and hard-cap behaviour.
-const CODEX_RUN_TIMEOUT_MS = 50 * 60 * 1000;
+const CODEX_RUN_TIMEOUT_MS = positiveIntEnv(
+  process.env.REPO_HUNTER_CODEX_RUN_TIMEOUT_MS ?? process.env.CODEX_RUN_TIMEOUT_MS,
+  90 * 60 * 1000,
+);
 const LOG_BUFFER_LIMIT = 600;
 const VALID_BACKENDS = new Set(['claude', 'codex']);
+const SERVER_STARTED_AT = new Date().toISOString();
+const SERVER_BOOT_ID = randomUUID();
+const SERVER_CAPABILITIES = Object.freeze([
+  'api-health-v1',
+  'runner-compatible-v1',
+  'rich-current-v1',
+  'codex-timeout-config-v1',
+]);
+const PACKAGE_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf-8')).version || null;
+  } catch {
+    return null;
+  }
+})();
+const GIT_HEAD = (() => {
+  const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: ROOT,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  return result.status === 0 ? result.stdout.trim() : null;
+})();
+const GIT_DIRTY_AT_BOOT = (() => {
+  const result = spawnSync('git', ['status', '--short'], {
+    cwd: ROOT,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  return result.status === 0 ? result.stdout.trim().length > 0 : null;
+})();
+
+function positiveIntEnv(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
 
 const send = (res, status, body, ct = 'application/json') => {
   res.writeHead(status, {
@@ -2032,6 +2073,16 @@ async function refreshBudgetMarker(backend, runState) {
   if (!runState?.tracker) return;
   const marker = await readInProgressMarker(backend);
   if (!marker) return;
+  marker.updated_at = new Date().toISOString();
+  marker.status = runState.status || marker.status || null;
+  marker.phase = runState.phase || marker.phase || null;
+  marker.phase_slot = runState.phaseSlot || marker.phase_slot || null;
+  marker.pid = runState.phaseSlot === 'synthesis'
+    ? (runState.synthChild?.pid ?? marker.pid)
+    : (runState.child?.pid ?? marker.pid);
+  marker.last_event_at = runState.lastEventAt
+    ? new Date(runState.lastEventAt).toISOString()
+    : marker.last_event_at || null;
   marker.budget = runState.tracker.snapshot();
   marker.budget.synth_model = runState.synthModel || null;
   await writeInProgressMarker(backend, marker);
@@ -2901,8 +2952,8 @@ function parseStreamLine(raw) {
 // drift apart.
 const MODEL_OPTIONS = Object.freeze({
   'sonnet-4.6':     { label: 'Sonnet 4.6',     backend: 'claude', claudeArg: 'sonnet' },
-  'opus-4.7':       { label: 'Opus 4.7',       backend: 'claude', claudeArg: 'claude-opus-4-7' },
-  'opus-4.7-1m':    { label: 'Opus 4.7 (1M)',  backend: 'claude', claudeArg: 'claude-opus-4-7[1m]' },
+  'opus-4.8':       { label: 'Opus 4.8',       backend: 'claude', claudeArg: 'claude-opus-4-8' },
+  'opus-4.8-1m':    { label: 'Opus 4.8 (1M)',  backend: 'claude', claudeArg: 'claude-opus-4-8[1m]' },
   'haiku-4.5':      { label: 'Haiku 4.5',      backend: 'claude', claudeArg: 'haiku' },
   'gpt-5.5/high':   { label: 'gpt-5.5/high',   backend: 'codex',  codex: { model: 'gpt-5.5', reasoning: 'high'  } },
   'gpt-5.5/xhigh':  { label: 'gpt-5.5/xhigh',  backend: 'codex',  codex: { model: 'gpt-5.5', reasoning: 'xhigh' } },
@@ -2915,9 +2966,9 @@ const MODEL_OPTIONS = Object.freeze({
 // docs/v2-decisions/budget-and-picker.md).
 const ROLE_OPTIONS = Object.freeze({
   claude: {
-    orchestrator: ['sonnet-4.6', 'opus-4.7', 'opus-4.7-1m'],
+    orchestrator: ['sonnet-4.6', 'opus-4.8', 'opus-4.8-1m'],
     scouts:       ['sonnet-4.6', 'haiku-4.5'],
-    synthesis:    ['opus-4.7', 'opus-4.7-1m', 'sonnet-4.6'],
+    synthesis:    ['opus-4.8', 'opus-4.8-1m', 'sonnet-4.6'],
   },
   codex: {
     orchestrator: ['gpt-5.5/high', 'gpt-5.5/xhigh'],
@@ -2933,8 +2984,8 @@ const ROLE_OPTIONS = Object.freeze({
 const PRESET_MODEL_DEFAULTS = Object.freeze({
   claude: {
     light:    { orchestrator: 'sonnet-4.6', scouts: 'haiku-4.5',  synthesis: 'sonnet-4.6' },
-    balanced: { orchestrator: 'sonnet-4.6', scouts: 'sonnet-4.6', synthesis: 'opus-4.7'   },
-    heavy:    { orchestrator: 'opus-4.7',   scouts: 'sonnet-4.6', synthesis: 'opus-4.7'   },
+    balanced: { orchestrator: 'sonnet-4.6', scouts: 'sonnet-4.6', synthesis: 'opus-4.8'   },
+    heavy:    { orchestrator: 'opus-4.8',   scouts: 'sonnet-4.6', synthesis: 'opus-4.8'   },
   },
   codex: {
     light:    { orchestrator: 'gpt-5.5/high',  scouts: 'gpt-5.4/medium', synthesis: 'gpt-5.5/high'  },
@@ -3011,6 +3062,17 @@ function applyPromptReplacements(template, replacements) {
   return prompt;
 }
 
+// Per-token partial-message events drive the live "typing" UI in the run
+// panel. Headless / overnight runs have no watcher, and the per-token stdout
+// volume they create is the prime back-pressure suspect behind the setup wedge
+// (CL3). Default on for interactive UX; the overnight runner sets
+// REPO_HUNTER_STREAM_PARTIALS=0 to drop the flag and shrink the stdout stream.
+const INCLUDE_PARTIAL_MESSAGES = process.env.REPO_HUNTER_STREAM_PARTIALS !== '0';
+
+// Setup watchdog deadline (CL3 / Codex C9). A healthy run leaves the `setup`
+// phase within a couple of minutes; if it has not, it is wedged. 0 disables.
+const SETUP_WATCHDOG_MS = Number(process.env.REPO_HUNTER_SETUP_WATCHDOG_MS ?? 8 * 60_000);
+
 function buildClaudeLaunch(prompt, { orchestratorPickerId, scoutBudgetUsd }) {
   // The SDK's --max-budget-usd is now the per-pool cap, not a single
   // run-wide ceiling. We pass the scout pool here; the synth pass is
@@ -3024,7 +3086,7 @@ function buildClaudeLaunch(prompt, { orchestratorPickerId, scoutBudgetUsd }) {
       '--print',
       '--verbose',                          // required by --output-format=stream-json
       '--output-format', 'stream-json',
-      '--include-partial-messages',
+      ...(INCLUDE_PARTIAL_MESSAGES ? ['--include-partial-messages'] : []),
       '--permission-mode', 'bypassPermissions',
       '--max-budget-usd', String(scoutBudgetUsd),
       '--model', claudeArg,
@@ -3051,7 +3113,7 @@ function buildSynthLaunch(prompt, { synthPickerId, synthBudgetUsd }) {
       '--print',
       '--verbose',
       '--output-format', 'stream-json',
-      '--include-partial-messages',
+      ...(INCLUDE_PARTIAL_MESSAGES ? ['--include-partial-messages'] : []),
       '--permission-mode', 'bypassPermissions',
       '--max-budget-usd', String(synthBudgetUsd),
       '--model', claudeArg,
@@ -3657,7 +3719,21 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     runId,
     pid: child.pid,
     started_at: startedAt,
+    updated_at: startedAt,
+    status: runState.status,
+    phase: runState.phase,
+    phase_slot: runState.phaseSlot,
+    last_event_at: new Date(runState.lastEventAt).toISOString(),
     config: runState.config,
+    server: {
+      pid: process.pid,
+      port: PORT,
+      boot_id: SERVER_BOOT_ID,
+      capabilities: SERVER_CAPABILITIES,
+      git_head: GIT_HEAD,
+      dirty_at_boot: GIT_DIRTY_AT_BOOT,
+    },
+    timeout_ms: launch.timeoutMs,
     budget: { ...runState.tracker.snapshot(), synth_model: runState.synthModel },
   });
 
@@ -3690,6 +3766,29 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
   // mark-phase.sh writes new values. Polling beats fs.watch for portability.
   startPhaseWatcher(safeBackend, runId);
 
+  // Setup watchdog (CL3 / Codex C9): a healthy run leaves the `setup` phase
+  // within a couple of minutes (compile-assignments + memory-packet, then
+  // wave1). If it is still in setup/null after the deadline it is wedged — the
+  // classic no-run.log, $0-spent, phase=setup hang seen under nested launch.
+  // Fail loudly and SIGTERM so the overnight runner classifies a partial and
+  // stops, instead of wedging all night. (Complements the runner's passive
+  // stall warnings, which warn but do not cancel.)
+  if (SETUP_WATCHDOG_MS > 0) {
+    runState.setupWatchdog = setTimeout(() => {
+      const cur = activeRuns.get(safeBackend);
+      if (!cur || cur.status !== 'running') return;
+      if (cur.phase && cur.phase !== 'setup') return; // progressed — healthy
+      emitEvent(safeBackend, makeEvent(EV.NOTICE, {
+        severity: 'error',
+        source: 'watchdog',
+        text: `setup watchdog: still in '${cur.phase || 'setup'}' after ${Math.round(SETUP_WATCHDOG_MS / 60_000)} min with no phase progress — treating as a setup wedge and stopping`,
+      }));
+      cur.setupWedged = true;
+      try { cur.child.kill('SIGTERM'); } catch {}
+    }, SETUP_WATCHDOG_MS);
+    runState.setupWatchdog.unref?.();
+  }
+
   let buffer = '';
   child.stdout.on('data', (chunk) => {
     buffer += chunk.toString('utf-8');
@@ -3697,25 +3796,29 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     while ((idx = buffer.indexOf('\n')) !== -1) {
       const raw = buffer.slice(0, idx);
       buffer = buffer.slice(idx + 1);
-      const evt = parseStreamLine(raw);
-      if (!evt) continue;
-      // Capture the final usage block — persisted on exit.
-      const usage = launch.captureUsage(evt);
-      const cur = activeRuns.get(safeBackend);
-      if (usage && cur) {
-        cur.usage = {
-          ...usage,
-          duration_ms: usage.duration_ms ?? Date.now() - new Date(startedAt).getTime(),
-        };
-        appendRunUsageEvent(safeBackend, cur.usage, 'stream').catch(() => {});
-        // Route per-turn cost through the v2 budget tracker. The
-        // helper fires wind-down / scout-cap / hard-cap transitions
-        // and refreshes the marker so wrapper.swift + UI see live
-        // spend.
-        routeUsageToBudget(safeBackend, usage, cur).catch(() => {});
+      try {
+        const evt = parseStreamLine(raw);
+        if (!evt) continue;
+        // Capture the final usage block — persisted on exit.
+        const usage = launch.captureUsage(evt);
+        const cur = activeRuns.get(safeBackend);
+        if (usage && cur) {
+          cur.usage = {
+            ...usage,
+            duration_ms: usage.duration_ms ?? Date.now() - new Date(startedAt).getTime(),
+          };
+          appendRunUsageEvent(safeBackend, cur.usage, 'stream').catch(() => {});
+          // Route per-turn cost through the v2 budget tracker. The
+          // helper fires wind-down / scout-cap / hard-cap transitions
+          // and refreshes the marker so wrapper.swift + UI see live
+          // spend.
+          routeUsageToBudget(safeBackend, usage, cur).catch(() => {});
+        }
+        const events = launch.summarizeEvent(evt, runState.parserCtx);
+        for (const ev of events) emitEvent(safeBackend, ev);
+      } catch (err) {
+        noteDrainError(safeBackend, 'orchestrator', err);
       }
-      const events = launch.summarizeEvent(evt, runState.parserCtx);
-      for (const ev of events) emitEvent(safeBackend, ev);
     }
   });
 
@@ -3744,6 +3847,7 @@ async function startRun({ topic, depth, preset, backend, models, budget, costCap
     const snapshot = activeRuns.get(safeBackend);
     if (snapshot) {
       if (snapshot.timeout) clearTimeout(snapshot.timeout);
+      if (snapshot.setupWatchdog) clearTimeout(snapshot.setupWatchdog);
       await persistRunBackend(safeBackend);
       await persistRunTopic(safeBackend, snapshot.config.topic);
       if (snapshot.usage) await persistRunUsage(safeBackend, snapshot.usage);
@@ -3933,8 +4037,20 @@ async function launchSynthesisPhase(backend, runState, runStartedAt) {
     runId: runState.runId,
     pid: synthChild.pid,
     started_at: runState.startedAt,
+    updated_at: new Date().toISOString(),
     config: runState.config,
     phase: 'synthesis',
+    phase_slot: 'synthesis',
+    status: runState.status,
+    last_event_at: runState.lastEventAt ? new Date(runState.lastEventAt).toISOString() : null,
+    server: {
+      pid: process.pid,
+      port: PORT,
+      boot_id: SERVER_BOOT_ID,
+      capabilities: SERVER_CAPABILITIES,
+      git_head: GIT_HEAD,
+      dirty_at_boot: GIT_DIRTY_AT_BOOT,
+    },
     budget: { ...runState.tracker.snapshot(), synth_model: synthModel },
   });
 
@@ -3945,20 +4061,24 @@ async function launchSynthesisPhase(backend, runState, runStartedAt) {
     while ((idx = synthBuffer.indexOf('\n')) !== -1) {
       const raw = synthBuffer.slice(0, idx);
       synthBuffer = synthBuffer.slice(idx + 1);
-      const evt = parseStreamLine(raw);
-      if (!evt) continue;
-      const usage = launch.captureUsage(evt);
-      const cur = activeRuns.get(backend);
-      if (usage && cur) {
-        cur.usage = {
-          ...usage,
-          duration_ms: usage.duration_ms ?? Date.now() - new Date(runStartedAt).getTime(),
-        };
-        appendRunUsageEvent(backend, cur.usage, 'synth-stream').catch(() => {});
-        routeUsageToBudget(backend, usage, cur).catch(() => {});
+      try {
+        const evt = parseStreamLine(raw);
+        if (!evt) continue;
+        const usage = launch.captureUsage(evt);
+        const cur = activeRuns.get(backend);
+        if (usage && cur) {
+          cur.usage = {
+            ...usage,
+            duration_ms: usage.duration_ms ?? Date.now() - new Date(runStartedAt).getTime(),
+          };
+          appendRunUsageEvent(backend, cur.usage, 'synth-stream').catch(() => {});
+          routeUsageToBudget(backend, usage, cur).catch(() => {});
+        }
+        const events = launch.summarizeEvent(evt, runState.parserCtx);
+        for (const ev of events) emitEvent(backend, ev);
+      } catch (err) {
+        noteDrainError(backend, 'synthesis', err);
       }
-      const events = launch.summarizeEvent(evt, runState.parserCtx);
-      for (const ev of events) emitEvent(backend, ev);
     }
   });
 
@@ -4109,6 +4229,18 @@ function trackScoutFinishedFromCandidateLine(rawLine, run) {
     const row = JSON.parse(rawLine);
     if (row?.scout_id) trackScoutFinished(run, { scout_id: row.scout_id });
   } catch {}
+}
+
+// A throw while processing a single stdout line (an unexpected event shape, a
+// summarizer bug) must never break out of the drain loop — an undrained pipe
+// fills, the child blocks on write, and the run wedges (CL3). Swallow, log
+// (throttled per run), and keep reading.
+function noteDrainError(backend, where, err) {
+  const run = activeRuns.get(backend);
+  if (run) run.drainErrors = (run.drainErrors || 0) + 1;
+  if (!run || run.drainErrors <= 3) {
+    console.error(`[drain:${where}] ${backend} stdout line error (continuing): ${err?.message || err}`);
+  }
 }
 
 function emitEvent(backend, ev) {
@@ -4578,6 +4710,181 @@ function scoutByLabel(run, label) {
   return run.scoutByLabel.get(label) ?? null;
 }
 
+async function statArtifact(absPath, relPath, kind) {
+  try {
+    const st = await fs.stat(absPath);
+    if (!st.isFile() && !st.isDirectory()) return null;
+    return {
+      kind,
+      path: relPath,
+      abs_path: absPath,
+      size: st.isFile() ? st.size : null,
+      mtime: st.mtime.toISOString(),
+      mtimeMs: st.mtimeMs,
+      ageMs: Math.max(0, Date.now() - st.mtimeMs),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function listDirArtifacts(absDir, relDir, kind, limit = 30) {
+  let names;
+  try {
+    names = await fs.readdir(absDir);
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const name of names.slice(0, 500)) {
+    const abs = path.join(absDir, name);
+    const rel = path.join(relDir, name);
+    const row = await statArtifact(abs, rel, kind);
+    if (row) rows.push(row);
+  }
+  rows.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return rows.slice(0, limit);
+}
+
+async function inspectRunDiskEvidence(runId) {
+  if (!runId) return null;
+  const runDir = path.join(DIGEST, runId);
+  const relRunDir = path.join('digest', 'runs', runId);
+  const directSpecs = [
+    ['state', 'state.json'],
+    ['progress', 'progress.log'],
+    ['events', 'run.log'],
+    ['candidates', 'candidates.ndjson'],
+    ['manifest', 'manifest.json'],
+    ['synthesis', 'synthesis.md'],
+    ['assignments', 'assignments.json'],
+    ['preflight', 'preflight.json'],
+    ['memory', 'memory-packet.json'],
+    ['paused', 'paused.json'],
+  ];
+  const direct = [];
+  for (const [kind, file] of directSpecs) {
+    const row = await statArtifact(path.join(runDir, file), path.join(relRunDir, file), kind);
+    if (row) direct.push(row);
+  }
+  const [scouts, pendingGems, gemDirs] = await Promise.all([
+    listDirArtifacts(path.join(runDir, 'scouts'), path.join(relRunDir, 'scouts'), 'scout-output', 50),
+    listDirArtifacts(path.join(runDir, 'pending-gems'), path.join(relRunDir, 'pending-gems'), 'pending-gem', 50),
+    listDirArtifacts(path.join(runDir, 'gems'), path.join(relRunDir, 'gems'), 'gem', 50),
+  ]);
+  const artifacts = [...direct, ...scouts, ...pendingGems, ...gemDirs]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const stateRaw = await safeRead(path.join(runDir, 'state.json'));
+  let state = null;
+  if (stateRaw) {
+    try { state = JSON.parse(stateRaw); } catch {}
+  }
+
+  const candidatesRaw = await safeRead(path.join(runDir, 'candidates.ndjson'));
+  const candidateLines = candidatesRaw
+    ? candidatesRaw.split('\n').filter((line) => line.trim())
+    : [];
+
+  const latest = artifacts[0] || null;
+  return {
+    runDir,
+    statePath: path.join(runDir, 'state.json'),
+    statePhase: state?.phase || null,
+    stateUpdatedAt: state?.updated_at || null,
+    phaseComplete: Object.fromEntries(
+      Object.entries(state || {})
+        .filter(([k, v]) => k.endsWith('_complete') && typeof v === 'boolean'),
+    ),
+    manifestExists: direct.some((a) => a.kind === 'manifest'),
+    runLogExists: direct.some((a) => a.kind === 'events'),
+    synthesisExists: direct.some((a) => a.kind === 'synthesis'),
+    candidateRows: candidateLines.length,
+    candidatesCount: countCandidatePayloads(candidateLines),
+    scoutFiles: scouts.length,
+    pendingGems: pendingGems.length,
+    gemDirs: gemDirs.length,
+    lastArtifact: latest ? {
+      kind: latest.kind,
+      path: latest.path,
+      abs_path: latest.abs_path,
+      size: latest.size,
+      mtime: latest.mtime,
+      ageMs: latest.ageMs,
+    } : null,
+    lastPersistedArtifactAt: latest?.mtime || null,
+    lastPersistedArtifactAgeMs: latest?.ageMs ?? null,
+  };
+}
+
+async function currentRunPayload(backend, run, { includeEvents = true } = {}) {
+  if (!run) return null;
+  const disk = await inspectRunDiskEvidence(run.runId);
+  const now = Date.now();
+  return {
+    backend,
+    runId: run.runId,
+    config: run.config,
+    startedAt: run.startedAt,
+    status: run.status,
+    phase: run.phase,
+    phaseSlot: run.phaseSlot,
+    phaseHistory: run.phaseHistory,
+    pid: run.pid ?? null,
+    childPid: run.child?.pid ?? null,
+    synthPid: run.synthChild?.pid ?? null,
+    timeoutMs: run.config?.backend === 'codex' ? CODEX_RUN_TIMEOUT_MS : null,
+    timedOut: !!run.timedOut,
+    scoutsInFlight: run.scoutsInFlight,
+    activeScouts: [...(run.activeScoutLabels || [])],
+    activeScoutIds: [...(run.activeScoutIds || [])],
+    candidatesCount: run.candidatesCount,
+    lastEventAt: run.lastEventAt,
+    lastEventAgeMs: run.lastEventAt ? Math.max(0, now - run.lastEventAt) : null,
+    disk,
+    markerPath: inProgressMarkerPath(backend),
+    budget: run.tracker?.snapshot?.() ?? null,
+    costCapUsd: run.costCapUsd ?? null,
+    ...(includeEvents ? { events: run.events.slice(-100) } : {}),
+    scouts: run.scoutNames ? Object.fromEntries(run.scoutNames) : {},
+  };
+}
+
+async function buildHealthPayload() {
+  const runs = {};
+  for (const backend of VALID_BACKENDS) {
+    runs[backend] = await currentRunPayload(backend, activeRuns.get(backend), { includeEvents: false });
+  }
+  return {
+    ok: true,
+    service: 'repo-hunter-viewer',
+    apiVersion: 1,
+    version: PACKAGE_VERSION,
+    capabilities: SERVER_CAPABILITIES,
+    server: {
+      bootId: SERVER_BOOT_ID,
+      startedAt: SERVER_STARTED_AT,
+      pid: process.pid,
+      port: PORT,
+      root: ROOT,
+      cwd: process.cwd(),
+      node: process.version,
+      code: {
+        gitHead: GIT_HEAD,
+        dirtyAtBoot: GIT_DIRTY_AT_BOOT,
+      },
+    },
+    config: {
+      validBackends: [...VALID_BACKENDS],
+      codexRunTimeoutMs: CODEX_RUN_TIMEOUT_MS,
+      codexRunTimeoutMinutes: Math.round(CODEX_RUN_TIMEOUT_MS / 60_000),
+      logBufferLimit: LOG_BUFFER_LIMIT,
+      defaultCostCapUsd: DEFAULT_COST_CAP_USD,
+    },
+    runs,
+  };
+}
+
 // ─── HTTP routing ──────────────────────────────────────────────────
 
 const STATIC_TYPES = {
@@ -4602,6 +4909,9 @@ const server = http.createServer(async (req, res) => {
     };
     let m;
 
+    if (u.pathname === '/api/health' && req.method === 'GET') {
+      return send(res, 200, await buildHealthPayload());
+    }
     if (u.pathname === '/api/runs') {
       return send(res, 200, await listRuns());
     }
@@ -4705,35 +5015,7 @@ const server = http.createServer(async (req, res) => {
       const out = { runs: {} };
       for (const backend of VALID_BACKENDS) {
         const r = activeRuns.get(backend);
-        out.runs[backend] = r ? {
-          backend,
-          runId: r.runId,
-          config: r.config,
-          startedAt: r.startedAt,
-          status: r.status,
-          phase: r.phase,
-          phaseHistory: r.phaseHistory,
-          scoutsInFlight: r.scoutsInFlight,
-          candidatesCount: r.candidatesCount,
-          lastEventAt: r.lastEventAt,
-          // Step 2.1 — surface the budget snapshot to the client so the
-          // cap-progress vital can render the authoritative spend total.
-          // BudgetTracker.snapshot() already lives in the runState; this
-          // is just the missing wire to the panel.
-          budget: r.tracker?.snapshot?.() ?? null,
-          // Step 2.3 — soft per-run cost cap (auto-stop threshold). null
-          // when no soft cap is set; the panel falls back to hard_cap_usd
-          // for the cap-progress vital in that case.
-          costCapUsd: r.costCapUsd ?? null,
-          // Replay slice — small enough that the polling loop's reconcile
-          // path stays cheap, big enough to reseed an empty panel.
-          events: r.events.slice(-100),
-          // Scout name table — the chip strip and the error tray render
-          // names from the live event stream, but a reconcile after a
-          // reconnect needs the full table so old chips don't lose their
-          // signing.
-          scouts: r.scoutNames ? Object.fromEntries(r.scoutNames) : {},
-        } : null;
+        out.runs[backend] = r ? await currentRunPayload(backend, r, { includeEvents: true }) : null;
       }
       return send(res, 200, out);
     }

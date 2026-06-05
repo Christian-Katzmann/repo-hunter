@@ -96,12 +96,51 @@ try {
   assert.ok(out.assignments.some((assignment) => assignment.query === 'prompt injection framework'));
   assert.ok(out.assignments.every((assignment) => !assignment.query.includes('building security observatory')));
 
+  // Long-sentence queue topics must yield real search concepts, not boundary
+  // bigrams like "querying over" or terms from Reject:/Per gem: clauses.
+  out = runTool('compile-assignments', {
+    run_id: runId,
+    backend: 'codex',
+    topic:
+      'PROFILE=library,pattern: Trustworthy natural-language and semantic-layer '
+      + 'querying over official or statistical datasets. Want: metric/semantic '
+      + 'layers (dbt-metrics, cube-style), grounded text-to-SQL with verification. '
+      + 'Reject: bare LLM-to-SQL toy wrappers, chat-over-docs RAG with no provenance. '
+      + 'Per gem: the trust mechanism for private-dashboard.example.',
+  });
+  assert.equal(out.assignments.length, 5);
+  const longTopicQueries = out.assignments.map((assignment) => assignment.query.toLowerCase());
+  assert.ok(
+    longTopicQueries.some((query) => query.includes('natural-language') || query.includes('semantic-layer')),
+    `expected a headline compound seed, got: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.some((query) => query.includes('text-to-sql') || query.includes('dbt-metrics') || query.includes('cube-style')),
+    `expected a Want-clause compound seed, got: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.every((query) => !/\bover\b/.test(query)),
+    `connective "over" leaked into a seed: ${longTopicQueries.join(' | ')}`,
+  );
+  assert.ok(
+    longTopicQueries.every((query) => !query.includes('wrapper') && !query.includes('private-dashboard')),
+    `reject/per-gem term leaked into a seed: ${longTopicQueries.join(' | ')}`,
+  );
+
   out = runTool('memory-packet', { run_id: runId });
   assert.equal(out.status, 'ok');
 
   out = runTool('preflight-assignments', { run_id: runId, offline: true });
   assert.equal(out.status, 'ok');
   assert.equal(out.assignments_passed, 5);
+  assert.equal(out.assignments_viable, 5);
+
+  out = runTool('preflight-assignments', { run_id: runId, offline: true, depth: 'quick' });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.assignments_passed, 3);
+  assert.equal(out.assignments_viable, 5);
+  assert.equal(out.assignments_limit, 3);
+  assert.ok(out.warnings.some((warning) => warning.includes('selected 3/5')));
 
   // ─── compile-assignments-web (Phase 3.2) ─────────────────────────
   // Classifier should pick gov-pattern, queries should include
@@ -290,6 +329,37 @@ try {
   ]);
   assert.notEqual(malformed.status, 0);
   assert.match(malformed.stdout, /unexpected positional argument/);
+
+  // ─── promote-candidates (CL5/CL11/Codex C5 — deterministic gem promotion) ──
+  // A run can "complete" with 0 recorded gems if the model improvised the
+  // final-eval step and its inline script broke. promote-candidates turns
+  // candidates.ndjson into recorded gems (manifest.gems + untriaged inbox),
+  // deduping by URL, KEEP/BORDERLINE by confidence.
+  const promoteRun = '2099-03-04-050607';
+  const promoteDir = path.join(root, 'digest', 'runs', promoteRun);
+  fs.mkdirSync(promoteDir, { recursive: true });
+  fs.writeFileSync(path.join(promoteDir, 'candidates.ndjson'), [
+    JSON.stringify({ scout_id: 'wave1-1', wave: '1', query: 'delta sync', search_kind: 'code', payload: [
+      { repo: 'acme/delta', url: 'https://github.com/acme/delta', title: 'Delta Sync Engine', summary: 'cursor-based sync', confidence: 0.9, tier: 'T1', profile: 'library' },
+      { repo: 'acme/dupe', url: 'https://github.com/acme/dupe', title: 'Dupe', summary: 's', confidence: 0.5, tier: 'T3', profile: 'library' },
+    ] }),
+    JSON.stringify({ scout_id: 'wave1-2', wave: '1', query: 'checkpoint', search_kind: 'code', payload: [
+      { repo: 'acme/dupe', url: 'https://github.com/acme/dupe', title: 'Dupe again', summary: 's', confidence: 0.6, tier: 'T3', profile: 'library' },
+    ] }),
+  ].join('\n') + '\n');
+  out = runTool('promote-candidates', { run_id: promoteRun });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.total_candidates, 2, 'two unique URLs after dedup');
+  assert.equal(out.promoted, 2);
+  const promoteManifest = JSON.parse(fs.readFileSync(path.join(promoteDir, 'manifest.json'), 'utf8'));
+  assert.equal(promoteManifest.gems.length, 2, 'both unique candidates recorded into manifest.gems');
+  assert.ok(promoteManifest.gems.some((g) => g.verdict === 'KEEP' && g.title === 'Delta Sync Engine'));
+  assert.ok(promoteManifest.gems.some((g) => g.verdict === 'BORDERLINE'), 'confidence<0.6 → BORDERLINE');
+  assert.equal(
+    dbRows(`SELECT g.id FROM gems g JOIN gem_status s ON s.gem_id = g.id WHERE s.run_id = '${promoteRun}';`).length,
+    0,
+    'promoted finds carry no gem_status row → they land in the untriaged review inbox',
+  );
 
   console.log('hunt-tools-smoke passed');
 } finally {

@@ -22,7 +22,7 @@ wave 1 (5 hunters, SEQUENTIAL — GitHub search is the scarce resource)
    ↓
 first-pass evaluate → decide wave 2 plan
    ↓
-wave 2 (≤3 refined queries sequential + ≤8 graph-walkers parallel)  [skippable]
+wave 2 (≤3 refined queries sequential + ≤8 graph-walkers sequential)  [skippable]
    ↓
 final evaluation + DB dedup
    ↓
@@ -34,8 +34,9 @@ GPT-5.5 synthesizer (use-cases + meta-patterns)
 **Why sequential wave 1:** GitHub search surfaces are rate-limited, with
 burst-shaping that's stricter than steady-state. Parallel bursts get half the
 hunters dropped. Sequential dispatch with natural per-hunter latency stays
-clear of the ceiling. Graph-walkers (which use repo/content APIs rather than
-the initial search surface) still run in parallel.
+clear of the ceiling. Graph-walkers use repo/content APIs rather than the
+initial search surface, but Codex local child sessions are more stable when
+walkers are dispatched sequentially.
 
 ---
 
@@ -73,7 +74,9 @@ regardless of profile or search kind.
 
 ### DEPTH (default: standard)
 
-- `quick` — Wave 1 only. Skip wave 2 + GPT-5.5 synthesizer. ~5 min run.
+- `quick` — Wave 1 only, capped by preflight to the first 3 viable scouts.
+  Skip wave 2 + GPT-5.5 synthesizer. Target a small, reliable sample rather
+  than a full sweep.
 - `standard` (default) — Full pipeline: wave 1 + wave 2 + synthesizer. ~15-20 min.
 - `deep` — Full pipeline + an extra graph-walking pass after wave 2 (walk the
   authors of wave-2 hits). ~30-45 min.
@@ -97,8 +100,8 @@ not the cheapest possible run.
 
 When instructed to spawn a hunter, graph-walker, or synthesizer, use Codex
 subagent delegation (`spawn_agent`), then wait for its final message. For
-sequential phases, wait for one subagent before spawning the next. For parallel
-graph-walkers, spawn every walker first, then wait until all have returned.
+every GitHub-shaped phase, including graph-walkers, wait for one subagent
+before spawning the next. Only web-shaped scouts may run in parallel.
 
 Codex has a local child-thread limit. After every `wait` returns, immediately
 close each completed child agent with `close_agent` once you have copied its
@@ -968,14 +971,15 @@ Identify HOT REPOS — repos whose wave-1 result was PROMISING. For each, dispat
 one graph-walker (template below). Don't spawn more than one walker per
 `{owner}/{repo}` pair.
 
-Graph-walkers don't use code search → **dispatch them in parallel** (spawn all
-walker subagents before waiting). They hit the core 5,000/hr budget which has
-massive headroom.
+Graph-walkers don't use code search, but Codex local child sessions are more
+reliable when they are dispatched sequentially. Spawn one walker, wait for it,
+record its return, close it, then spawn the next.
 
 ### Spawn order
 
 1. Refined-query hunters first, sequentially (uses scarce code-search budget)
-2. Then graph-walkers, in parallel (uses abundant core API budget)
+2. Then graph-walkers, sequentially (uses core API budget without stressing
+   local child-session limits)
 
 ### Wave 2 persistence
 
@@ -988,8 +992,8 @@ node scripts/hunt-tools.mjs record-scout-return \
 ```
 After all refined hunters: `node scripts/hunt-tools.mjs mark-phase --run-id "<TS>" --phase wave2_refined --status done`.
 
-For graph-walkers spawned in parallel: as each `wait` returns, run
-`record-scout-return` for that walker before `close_agent`:
+For graph-walkers: after each `wait` returns, run `record-scout-return` for
+that walker before `close_agent`, then spawn the next walker:
 ```bash
 node scripts/hunt-tools.mjs record-scout-return \
   --run-id "<TS>" --scout-id "walk-<owner>-<repo>" --wave "2-walk" \
@@ -1477,7 +1481,7 @@ updates `synthesis_written` based on whether `synthesis.md` landed.
   searched for literal abandonment language instead of high-recall repo
   categories.
 - Wave 2 budget: max 3 refined-query hunters (sequential, same search kind as
-  their seed) + max 8 graph-walkers (parallel).
+  their seed) + max 8 graph-walkers (sequential).
 - Synthesizer runs on GPT-5.5 once; if it fails, log it and continue (the digest
   is still valid without synthesis.md).
 - Hard time cap: the runtime block's CODEX_TIMEOUT_MINUTES value. If approaching it, write what you have and
@@ -1669,7 +1673,9 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
    and `preflight.json`. If preflight returns `no_viable_assignments`, stop
    before spawning scouts, run `finalize-run` with zero counts, and print the
    empty-manifest path. Otherwise use `preflight.json.assignments` as the
-   authoritative wave-1 list; do not spawn failed assignments.
+   authoritative wave-1 list; do not spawn failed assignments. For
+   `DEPTH=quick`, this list is intentionally capped to 3 viable assignments by
+   preflight; do not go back to `assignments.json` to add the omitted slots.
 9. Calibration:
    - For `skills-hunt`, read the 3 calibration files listed under
      "Calibration" above.
@@ -1703,7 +1709,7 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
       `wave2r-<n>`). After each wait + before close_agent, call
       `record-scout-return` with wave token `2-refined`. After all done, mark
       `wave2_refined` done.
-    - Then spawn graph-walkers in parallel (use `{SCOUT_ID}` =
+    - Then spawn graph-walkers sequentially (use `{SCOUT_ID}` =
       `walk-<sanitized-owner>-<sanitized-repo>`, lowercase, non-alphanumeric → `-`).
       As each wait returns, call `record-scout-return` with wave token
       `2-walk` before closing that walker. After all done, mark
@@ -1711,7 +1717,7 @@ fall back to TOPIC=`skills-hunt`, DEPTH=`standard`, PRESET=`balanced`.
 16. When all return: combine with wave-1 PROMISINGs.
 
 **Wave 3 — only if `DEPTH=deep`**
-17. Walk the authors of every wave-2 hit. Spawn up to 8 in parallel
+17. Walk the authors of every wave-2 hit. Spawn up to 8 sequentially
     (`{SCOUT_ID}` = `walk3-<n>`). Call `record-scout-return` with wave token
     `3-walk` before each close. After all done, mark `wave3` done.
 

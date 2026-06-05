@@ -219,6 +219,7 @@ async function main() {
         'mark-phase',
         'record-scout-return',
         'record-gem',
+        'promote-candidates',
         'build-synthesis-packet',
         'finalize-run',
       ],
@@ -236,6 +237,7 @@ async function main() {
     'mark-phase': markPhase,
     'record-scout-return': recordScoutReturn,
     'record-gem': recordGem,
+    'promote-candidates': promoteCandidates,
     'build-synthesis-packet': buildSynthesisPacket,
     'finalize-run': finalizeRun,
   };
@@ -672,8 +674,37 @@ function keywords(topic) {
     .slice(0, 8);
 }
 
+// Connectives and gem-definition scaffolding that slip through the keyword
+// stoplist but are never topic content. Left in, they produced boundary-
+// spanning noise seeds like "querying over" / "over time" and let scouts
+// search the "Want:" header word itself.
+const SEED_STOP = new Set([
+  'over', 'onto', 'upon', 'via', 'per', 'using', 'used', 'based', 'within',
+  'without', 'through', 'toward', 'towards', 'beyond', 'atop', 'into', 'across',
+  'around', 'among', 'amongst', 'versus', 'vs', 'etc',
+  'want', 'wants', 'wanted', 'seeking', 'goal', 'gem', 'gems', 'reject',
+  'rejects', 'welcome', 'welcomed', 'each', 'every', 'time', 'times',
+  'local-first', 'open-source', 'state-of-the-art',
+]);
+
+// Two/three-letter tokens that are real, searchable technical terms.
+const SHORT_TECH_SEEDS = new Set([
+  'ai', 'ci', 'cd', 'ml', 'sql', 'llm', 'api', 'rag', 'sdk', 'orm', 'dsl',
+  'tts', 'stt', 'p2p',
+]);
+
+// Restrict seed generation to the part of a topic that describes what to find:
+// the headline and the Want: wishlist. Reject: lists anti-topic terms, and Per
+// gem: often names private projects; searching either hurts gem yield.
+function topicSearchText(topic) {
+  let text = String(topic || '');
+  const cut = text.search(/\b(?:reject|rejects|per[\s-]?gem)\b\s*:/i);
+  if (cut > 0) text = text.slice(0, cut);
+  return text.replace(/\b(?:want|wants|seeking|goal)\s*:/gi, ' ');
+}
+
 function topicSearchSeeds(topic) {
-  const text = searchableTopicText(topic).toLowerCase();
+  const text = searchableTopicText(topicSearchText(topic)).toLowerCase();
   const seeds = [];
   const add = (seed) => {
     const normalized = seed.trim().replace(/\s+/g, ' ');
@@ -691,11 +722,28 @@ function topicSearchSeeds(topic) {
     add('dependency audit');
   }
 
-  const base = keywords(topic);
+  const isStrong = (token) =>
+    token.includes('-') || token.length >= 4 || SHORT_TECH_SEEDS.has(token);
+
+  // Hyphenated compounds such as semantic-layer, knowledge-tracing, and
+  // dbt-metrics are usually high-signal seeds, but they can live deep in the
+  // wishlist and get lost to keywords()' doc-order cap. Harvest them directly.
+  const compounds = [...new Set(
+    (text.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)+/gu) || [])
+      .filter((compound) => compound.length >= 5 && !SEED_STOP.has(compound) && !/^\d/.test(compound)),
+  )].sort((a, b) => a.split('-').length - b.split('-').length);
+
+  // Concept bigrams, but only between two strong tokens - never a connective.
+  const base = keywords(topicSearchText(topic)).filter((token) => !SEED_STOP.has(token));
+  const bigrams = [];
   for (let i = 0; i < base.length - 1; i += 1) {
-    add(`${base[i]} ${base[i + 1]}`);
+    if (isStrong(base[i]) && isStrong(base[i + 1])) bigrams.push(`${base[i]} ${base[i + 1]}`);
   }
-  if (base.length >= 3) add(base.slice(0, 3).join(' '));
+
+  compounds.forEach(add);
+  bigrams.filter((bigram) => bigram.includes('-')).forEach(add);
+  bigrams.forEach(add);
+  base.filter(isStrong).forEach(add);
   base.forEach(add);
 
   return seeds.slice(0, 8);
@@ -1198,21 +1246,36 @@ async function preflightAssignments(input) {
     }
     rows.push(result);
   }
-  const passing = rows.filter((row) => row.passed).map((row) => row.assignment);
+  const viable = rows.filter((row) => row.passed).map((row) => row.assignment);
+  const selectionLimit = preflightAssignmentLimit(input);
+  const passing = selectionLimit == null ? viable : viable.slice(0, selectionLimit);
   const status = passing.length ? 'ok' : 'no_viable_assignments';
+  const warnings = [];
+  if (selectionLimit != null && viable.length > passing.length) {
+    warnings.push(`depth=quick selected ${passing.length}/${viable.length} viable assignments`);
+  }
   const output = {
     status,
     run_id: runId,
     assignments_total: assignmentsInput.length,
     assignments_passed: passing.length,
+    assignments_viable: viable.length,
+    ...(selectionLimit != null ? { assignments_limit: selectionLimit } : {}),
     assignments: passing,
     results: rows,
+    warnings,
   };
   await writeJsonFile(path.join(runDir(runId), 'preflight.json'), output);
   if (!passing.length) {
     await writeEmptyManifest(runId, input, assignmentsInput);
   }
   return output;
+}
+
+function preflightAssignmentLimit(input) {
+  const explicit = Math.floor(metric(input.assignment_limit ?? input.max_assignments, 0));
+  if (explicit > 0) return explicit;
+  return String(input.depth || '').toLowerCase() === 'quick' ? 3 : null;
 }
 
 async function preflightOne(assignment, input) {
@@ -1799,11 +1862,14 @@ async function recordGem(input) {
     await fs.writeFile(path.join(gemDir, 'notes.md'), gem.notes);
     const manifest = await updateManifestForGem(runId, gem.meta, false);
     const row = dbQuery(`SELECT id FROM gems WHERE source_key = ${sq(sourceKey)};`)[0];
-    if (row?.id != null) {
+    // 'untriaged' means "leave it in the review inbox": the review query
+    // COALESCEs a missing status row to 'untriaged', and the gem_status CHECK
+    // only allows shortlist/approved/rejected — so we deliberately write no row.
+    if (row?.id != null && input.status !== 'untriaged') {
       const now = new Date().toISOString();
       dbExec(`
         INSERT INTO gem_status (gem_id, run_id, status, changed_at, note)
-        VALUES (${Number(row.id)}, ${sq(runId)}, 'shortlist', ${sq(now)}, NULL)
+        VALUES (${Number(row.id)}, ${sq(runId)}, ${sq(input.status || 'shortlist')}, ${sq(now)}, NULL)
         ON CONFLICT(gem_id, run_id) DO UPDATE SET
           status = excluded.status,
           changed_at = excluded.changed_at,
@@ -1840,6 +1906,86 @@ async function recordGem(input) {
   }
   await writeJsonFile(markerFile, result);
   return result;
+}
+
+// Deterministic gem promotion (Codex C5 / CL11). The model-driven final-eval
+// step is brittle — it has hand-rolled an inline script that broke, leaving a
+// run "completed" with 0 recorded gems despite dozens of good scout finds (run
+// 2026-06-05-110412). This turns candidates.ndjson into real gems through the
+// same recordGem path, so manifest.gems[] + findings.db are populated and the
+// finds land in the review inbox (status=untriaged) for triage. Idempotent:
+// recordGem dedupes by source_key and a per-rank marker.
+async function promoteCandidates(input) {
+  const runId = requireRunId(input);
+  const dir = runDir(runId);
+  const rows = await readCandidateLines(path.join(dir, 'candidates.ndjson'));
+  const seen = new Set();
+  const flat = [];
+  for (const row of rows) {
+    for (const c of Array.isArray(row?.payload) ? row.payload : []) {
+      const url = c.url || (c.repo ? `https://github.com/${c.repo}` : null);
+      if (!url) continue;
+      const key = String(url).toLowerCase().replace(/\/+$/, '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      flat.push({ ...c, url, scout_id: row.scout_id, query: row.query, search_kind: c.search_kind || row.search_kind || null });
+    }
+  }
+  // Best finds first, so a --limit keeps the strongest.
+  flat.sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0));
+  const minConfidence = Number(input.min_confidence ?? input.minConfidence ?? 0);
+  const keepThreshold = Number(input.keep_threshold ?? input.keepThreshold ?? 0.6);
+  const limit = Number(input.limit) > 0 ? Number(input.limit) : flat.length;
+  const chosen = flat.filter((c) => (Number(c.confidence) || 0) >= minConfidence).slice(0, limit);
+
+  let promoted = 0;
+  let duplicates = 0;
+  let rankN = 1;
+  for (const c of chosen) {
+    const rank = String(rankN++).padStart(3, '0');
+    const conf = Number(c.confidence);
+    const pending = {
+      meta: {
+        rank: Number(rank),
+        verdict: Number.isFinite(conf) && conf < keepThreshold ? 'BORDERLINE' : 'KEEP',
+        title: c.title || c.repo || '(untitled)',
+        summary: c.summary || '',
+        confidence: Number.isFinite(conf) ? conf : 0,
+        tier: c.tier || null,
+        language: c.language || null,
+        flavor: c.flavor || null,
+        ecosystem: c.ecosystem || null,
+        profile: c.profile || null,
+        search_kind: c.search_kind || null,
+        source: { repo: c.repo || null, path: c.path || null, url: c.url },
+      },
+      content: c.raw_content || c.summary || '',
+      notes: `Auto-promoted from candidates.ndjson — scout ${c.scout_id || '?'}, query "${c.query || ''}". Not human-curated; triage in the inbox.`,
+    };
+    await writeJsonFile(path.join(dir, 'pending-gems', `${rank}.json`), pending);
+    const res = await recordGem({ run_id: runId, rank, status: 'untriaged' });
+    if (res.status === 'new') promoted += 1;
+    else if (res.status === 'duplicate') duplicates += 1;
+  }
+
+  // recordGem already refreshed manifest.gems[] + gems_kept/borderline; set the
+  // promoted-candidate count so the run no longer reads as "0 gems".
+  const manifestPath = path.join(dir, 'manifest.json');
+  const manifest = await readJsonFile(manifestPath, null);
+  if (manifest) {
+    manifest.candidates_promoted = Math.max(manifest.candidates_promoted || 0, promoted + duplicates);
+    await writeJsonFile(manifestPath, manifest);
+    dbExec(`UPDATE runs SET candidates_promoted = ${promoted + duplicates}, gems_kept = ${manifest.gems_kept || 0}, gems_borderline = ${manifest.gems_borderline || 0} WHERE id = ${sq(runId)};`);
+  }
+  return {
+    status: 'ok',
+    run_id: runId,
+    total_candidates: flat.length,
+    promoted,
+    duplicates,
+    gems_kept: manifest?.gems_kept ?? null,
+    gems_borderline: manifest?.gems_borderline ?? null,
+  };
 }
 
 function normalizePendingGem(pending, rank) {

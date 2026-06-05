@@ -70,6 +70,10 @@ REPO_HUNTER_MAX_BUDGET=10 npm start
 
 ## How It Works
 
+![Repo Hunter local research loop](design/diagrams/repo-hunter-loop.svg)
+
+*Repo Hunter keeps expensive AI work at the edge: scouts write local run folders, the viewer turns them into triage, and SQLite memory shapes the next hunt.*
+
 ```text
 viewer
   -> prepares run settings and starts an agent CLI process
@@ -144,8 +148,19 @@ These paths are ignored by git. Back them up if the data matters.
 Publication assets live in `design/`:
 
 - `design/screenshots/` contains the README hero and supporting screenshots.
+- `design/diagrams/repo-hunter-loop.svg` is the remembered system map.
 - `design/social/social-preview.png` is the GitHub social preview source.
+- `design/trailer/` contains the trailer brief and local render source.
 - `design/visual-principles.md` records the screenshot and social preview rules.
+
+## Trust Surface
+
+- [Provocation](PROVOCATION.md): why Repo Hunter optimizes for the research
+  trail, not one more answer.
+- [Failure modes](docs/failure-modes.md): how runs can mislead, stall, or spend
+  quota unexpectedly.
+- [Security policy](SECURITY.md): what counts as a security issue for a
+  local-first runner.
 
 ## Development
 
