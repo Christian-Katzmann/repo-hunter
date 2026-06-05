@@ -7,7 +7,7 @@
 // server compatibility, partial-run classification, and process cleanup.
 
 import { setTimeout as sleep } from 'node:timers/promises';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -454,6 +454,29 @@ export class OvernightRunner {
     return null;
   }
 
+  // Gem-promotion safety net (CL5 / CL11 / Codex C5). A run can "complete"
+  // (manifest present) yet record 0 gems if the orchestrator improvised the
+  // final-eval step and its inline script broke (see run 2026-06-05-110412).
+  // When that happens but scouts found candidates, deterministically promote
+  // them so an overnight never yields a hollow 0-gem "success". No-op when the
+  // run already recorded gems or found nothing.
+  async promoteIfEmpty(runId) {
+    const dir = path.join(this.cfg.root, 'digest', 'runs', runId);
+    let gemsKept = 0;
+    try { gemsKept = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf-8')).gems_kept || 0; } catch {}
+    let hasCandidates = false;
+    try { hasCandidates = (await stat(path.join(dir, 'candidates.ndjson'))).size > 0; } catch {}
+    if (gemsKept > 0 || !hasCandidates) return;
+    this.log(`${runId}: completed with 0 recorded gems but candidates exist — auto-promoting (final-eval likely stalled)`);
+    const res = spawnSync(process.execPath, ['scripts/hunt-tools.mjs', 'promote-candidates', '--run-id', runId], {
+      cwd: this.cfg.root,
+      env: cleanedEnv(),
+      encoding: 'utf-8',
+    });
+    const out = (res.stdout || '').trim().split('\n').filter(Boolean).pop();
+    this.log(`${runId}: promote-candidates → ${out || (res.stderr || '').trim() || `exit ${res.status}`}`);
+  }
+
   async startOwnedServer(port) {
     this.log(`starting owned viewer server on :${port}`);
     this.ownServer = spawn(process.execPath, ['viewer/server.mjs'], {
@@ -618,6 +641,7 @@ export class OvernightRunner {
         entry.minutes = Math.round(mins);
         entry.evidence = completion;
         if (completion.ok) {
+          await this.promoteIfEmpty(entry.runId);
           this.status.completed += 1;
           this.log(`${tag} DONE in ${entry.minutes} min (${entry.runId})`);
         } else {

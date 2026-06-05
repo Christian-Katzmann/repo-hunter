@@ -219,6 +219,7 @@ async function main() {
         'mark-phase',
         'record-scout-return',
         'record-gem',
+        'promote-candidates',
         'build-synthesis-packet',
         'finalize-run',
       ],
@@ -236,6 +237,7 @@ async function main() {
     'mark-phase': markPhase,
     'record-scout-return': recordScoutReturn,
     'record-gem': recordGem,
+    'promote-candidates': promoteCandidates,
     'build-synthesis-packet': buildSynthesisPacket,
     'finalize-run': finalizeRun,
   };
@@ -1860,11 +1862,14 @@ async function recordGem(input) {
     await fs.writeFile(path.join(gemDir, 'notes.md'), gem.notes);
     const manifest = await updateManifestForGem(runId, gem.meta, false);
     const row = dbQuery(`SELECT id FROM gems WHERE source_key = ${sq(sourceKey)};`)[0];
-    if (row?.id != null) {
+    // 'untriaged' means "leave it in the review inbox": the review query
+    // COALESCEs a missing status row to 'untriaged', and the gem_status CHECK
+    // only allows shortlist/approved/rejected — so we deliberately write no row.
+    if (row?.id != null && input.status !== 'untriaged') {
       const now = new Date().toISOString();
       dbExec(`
         INSERT INTO gem_status (gem_id, run_id, status, changed_at, note)
-        VALUES (${Number(row.id)}, ${sq(runId)}, 'shortlist', ${sq(now)}, NULL)
+        VALUES (${Number(row.id)}, ${sq(runId)}, ${sq(input.status || 'shortlist')}, ${sq(now)}, NULL)
         ON CONFLICT(gem_id, run_id) DO UPDATE SET
           status = excluded.status,
           changed_at = excluded.changed_at,
@@ -1901,6 +1906,86 @@ async function recordGem(input) {
   }
   await writeJsonFile(markerFile, result);
   return result;
+}
+
+// Deterministic gem promotion (Codex C5 / CL11). The model-driven final-eval
+// step is brittle — it has hand-rolled an inline script that broke, leaving a
+// run "completed" with 0 recorded gems despite dozens of good scout finds (run
+// 2026-06-05-110412). This turns candidates.ndjson into real gems through the
+// same recordGem path, so manifest.gems[] + findings.db are populated and the
+// finds land in the review inbox (status=untriaged) for triage. Idempotent:
+// recordGem dedupes by source_key and a per-rank marker.
+async function promoteCandidates(input) {
+  const runId = requireRunId(input);
+  const dir = runDir(runId);
+  const rows = await readCandidateLines(path.join(dir, 'candidates.ndjson'));
+  const seen = new Set();
+  const flat = [];
+  for (const row of rows) {
+    for (const c of Array.isArray(row?.payload) ? row.payload : []) {
+      const url = c.url || (c.repo ? `https://github.com/${c.repo}` : null);
+      if (!url) continue;
+      const key = String(url).toLowerCase().replace(/\/+$/, '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      flat.push({ ...c, url, scout_id: row.scout_id, query: row.query, search_kind: c.search_kind || row.search_kind || null });
+    }
+  }
+  // Best finds first, so a --limit keeps the strongest.
+  flat.sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0));
+  const minConfidence = Number(input.min_confidence ?? input.minConfidence ?? 0);
+  const keepThreshold = Number(input.keep_threshold ?? input.keepThreshold ?? 0.6);
+  const limit = Number(input.limit) > 0 ? Number(input.limit) : flat.length;
+  const chosen = flat.filter((c) => (Number(c.confidence) || 0) >= minConfidence).slice(0, limit);
+
+  let promoted = 0;
+  let duplicates = 0;
+  let rankN = 1;
+  for (const c of chosen) {
+    const rank = String(rankN++).padStart(3, '0');
+    const conf = Number(c.confidence);
+    const pending = {
+      meta: {
+        rank: Number(rank),
+        verdict: Number.isFinite(conf) && conf < keepThreshold ? 'BORDERLINE' : 'KEEP',
+        title: c.title || c.repo || '(untitled)',
+        summary: c.summary || '',
+        confidence: Number.isFinite(conf) ? conf : 0,
+        tier: c.tier || null,
+        language: c.language || null,
+        flavor: c.flavor || null,
+        ecosystem: c.ecosystem || null,
+        profile: c.profile || null,
+        search_kind: c.search_kind || null,
+        source: { repo: c.repo || null, path: c.path || null, url: c.url },
+      },
+      content: c.raw_content || c.summary || '',
+      notes: `Auto-promoted from candidates.ndjson — scout ${c.scout_id || '?'}, query "${c.query || ''}". Not human-curated; triage in the inbox.`,
+    };
+    await writeJsonFile(path.join(dir, 'pending-gems', `${rank}.json`), pending);
+    const res = await recordGem({ run_id: runId, rank, status: 'untriaged' });
+    if (res.status === 'new') promoted += 1;
+    else if (res.status === 'duplicate') duplicates += 1;
+  }
+
+  // recordGem already refreshed manifest.gems[] + gems_kept/borderline; set the
+  // promoted-candidate count so the run no longer reads as "0 gems".
+  const manifestPath = path.join(dir, 'manifest.json');
+  const manifest = await readJsonFile(manifestPath, null);
+  if (manifest) {
+    manifest.candidates_promoted = Math.max(manifest.candidates_promoted || 0, promoted + duplicates);
+    await writeJsonFile(manifestPath, manifest);
+    dbExec(`UPDATE runs SET candidates_promoted = ${promoted + duplicates}, gems_kept = ${manifest.gems_kept || 0}, gems_borderline = ${manifest.gems_borderline || 0} WHERE id = ${sq(runId)};`);
+  }
+  return {
+    status: 'ok',
+    run_id: runId,
+    total_candidates: flat.length,
+    promoted,
+    duplicates,
+    gems_kept: manifest?.gems_kept ?? null,
+    gems_borderline: manifest?.gems_borderline ?? null,
+  };
 }
 
 function normalizePendingGem(pending, rank) {

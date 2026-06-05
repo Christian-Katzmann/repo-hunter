@@ -1137,6 +1137,28 @@ Rank KEEP/BORDERLINE candidates: KEEPs first by usefulness/rarity, then
 BORDERLINEs. The shared tool owns dedup, DB writes, gem folder writes, and
 manifest regeneration.
 
+**Never hand-roll a script to write gems.** Recording gems means calling the
+shared tool — `record-gem` (one curated gem at a time, below) or
+`promote-candidates` (one command, all of `candidates.ndjson` at once). An
+inline `python`/`node` script has silently broken runs: a multi-line script
+collapsed onto one line → syntax error → 0 gems recorded despite dozens of good
+finds. The run then looks "done" with an empty gems folder.
+
+If you are low on budget or context, do NOT skip recording — run the batch
+promotion instead of the per-gem loop:
+
+```bash
+node scripts/hunt-tools.mjs promote-candidates --run-id "<TS>"
+```
+
+It deduplicates `candidates.ndjson`, records every find as a gem (KEEP, or
+BORDERLINE below 0.6 confidence) into `manifest.gems` + the review inbox, and
+updates counts — then jump straight to synthesis. Prefer the curated per-gem
+loop below when you have budget; use `promote-candidates` as the reliable
+fallback. (The overnight runner also calls it automatically if a run finishes
+with 0 recorded gems but candidates exist, so a night never yields a hollow
+0-gem result — but do it yourself so synthesis sees the gems.)
+
 ### Incremental write loop (per Crash safety contract (d) + (e))
 
 Process candidates **one at a time** in rank order. For each KEEP/BORDERLINE

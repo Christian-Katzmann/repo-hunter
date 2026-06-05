@@ -330,6 +330,37 @@ try {
   assert.notEqual(malformed.status, 0);
   assert.match(malformed.stdout, /unexpected positional argument/);
 
+  // ─── promote-candidates (CL5/CL11/Codex C5 — deterministic gem promotion) ──
+  // A run can "complete" with 0 recorded gems if the model improvised the
+  // final-eval step and its inline script broke. promote-candidates turns
+  // candidates.ndjson into recorded gems (manifest.gems + untriaged inbox),
+  // deduping by URL, KEEP/BORDERLINE by confidence.
+  const promoteRun = '2099-03-04-050607';
+  const promoteDir = path.join(root, 'digest', 'runs', promoteRun);
+  fs.mkdirSync(promoteDir, { recursive: true });
+  fs.writeFileSync(path.join(promoteDir, 'candidates.ndjson'), [
+    JSON.stringify({ scout_id: 'wave1-1', wave: '1', query: 'delta sync', search_kind: 'code', payload: [
+      { repo: 'acme/delta', url: 'https://github.com/acme/delta', title: 'Delta Sync Engine', summary: 'cursor-based sync', confidence: 0.9, tier: 'T1', profile: 'library' },
+      { repo: 'acme/dupe', url: 'https://github.com/acme/dupe', title: 'Dupe', summary: 's', confidence: 0.5, tier: 'T3', profile: 'library' },
+    ] }),
+    JSON.stringify({ scout_id: 'wave1-2', wave: '1', query: 'checkpoint', search_kind: 'code', payload: [
+      { repo: 'acme/dupe', url: 'https://github.com/acme/dupe', title: 'Dupe again', summary: 's', confidence: 0.6, tier: 'T3', profile: 'library' },
+    ] }),
+  ].join('\n') + '\n');
+  out = runTool('promote-candidates', { run_id: promoteRun });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.total_candidates, 2, 'two unique URLs after dedup');
+  assert.equal(out.promoted, 2);
+  const promoteManifest = JSON.parse(fs.readFileSync(path.join(promoteDir, 'manifest.json'), 'utf8'));
+  assert.equal(promoteManifest.gems.length, 2, 'both unique candidates recorded into manifest.gems');
+  assert.ok(promoteManifest.gems.some((g) => g.verdict === 'KEEP' && g.title === 'Delta Sync Engine'));
+  assert.ok(promoteManifest.gems.some((g) => g.verdict === 'BORDERLINE'), 'confidence<0.6 → BORDERLINE');
+  assert.equal(
+    dbRows(`SELECT g.id FROM gems g JOIN gem_status s ON s.gem_id = g.id WHERE s.run_id = '${promoteRun}';`).length,
+    0,
+    'promoted finds carry no gem_status row → they land in the untriaged review inbox',
+  );
+
   console.log('hunt-tools-smoke passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
