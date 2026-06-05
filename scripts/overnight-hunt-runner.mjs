@@ -354,7 +354,11 @@ async function canBindPort(port) {
     server.once('listening', () => {
       server.close(() => resolve(true));
     });
-    server.listen(port, '127.0.0.1');
+    // Bind exactly like viewer/server.mjs (`server.listen(PORT)` → all
+    // interfaces / `::`). Checking only 127.0.0.1 here would call a port "free"
+    // that the desktop app holds on `::`, then the owned server would crash with
+    // EADDRINUSE. The check must use the same interface as the real bind.
+    server.listen(port);
   });
 }
 
@@ -469,11 +473,24 @@ export class OvernightRunner {
       stdio: ['ignore', 'inherit', 'inherit'],
       detached: false,
     });
-    this.ownServer.once('exit', (code, signal) => {
-      if (!this.stopping) this.log(`owned server exited unexpectedly code=${code ?? '?'} signal=${signal ?? '-'}`);
+    const exited = new Promise((resolve) => {
+      this.ownServer.once('exit', (code, signal) => {
+        if (!this.stopping) this.log(`owned server exited code=${code ?? '?'} signal=${signal ?? '-'}`);
+        resolve({ code, signal });
+      });
     });
-    const health = await this.waitForCompatibleHealth(port, 60_000);
-    if (!health) throw new Error(`owned server on :${port} did not become compatible`);
+    // Race readiness against an early exit. If the port is held by a
+    // non-compatible server (e.g. the desktop app) the spawned server dies with
+    // EADDRINUSE almost immediately — surface that fast so ensureServer can roll
+    // to the next port instead of blocking for the full health timeout.
+    const outcome = await Promise.race([
+      this.waitForCompatibleHealth(port, 60_000).then((health) => ({ health })),
+      exited.then((info) => ({ exited: info })),
+    ]);
+    if (outcome.exited) {
+      throw new Error(`owned server on :${port} exited before becoming healthy (code=${outcome.exited.code ?? '?'}) — port likely occupied`);
+    }
+    if (!outcome.health) throw new Error(`owned server on :${port} did not become compatible`);
     this.log(`owned server ready on :${port} (pid ${this.ownServer.pid})`);
   }
 
@@ -498,8 +515,19 @@ export class OvernightRunner {
         continue;
       }
       this.setPort(port);
-      await this.startOwnedServer(port);
-      return;
+      try {
+        await this.startOwnedServer(port);
+        return;
+      } catch (err) {
+        // The bind raced and lost (port grabbed between the free-check and
+        // spawn, or an interface mismatch). Clean up the dead child and try the
+        // next port under portAuto.
+        this.log(`could not start owned server on :${port}: ${err.message}`);
+        if (this.ownServer && !this.ownServer.killed) { try { this.ownServer.kill('SIGTERM'); } catch {} }
+        this.ownServer = null;
+        if (!this.cfg.portAuto) throw err;
+        continue;
+      }
     }
     throw new Error(`no compatible/free port found from :${this.cfg.port} through :${this.cfg.port + this.cfg.portSearchLimit}`);
   }
